@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "会话 Webhook 端点",
+    "description": "给一个会话建命名、可吊销的 webhook URL，让外部脚本、CI、监控把一条消息投进这个会话。"
+  }
+}

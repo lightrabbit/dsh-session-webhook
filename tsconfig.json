@@ -1,0 +1,23 @@
+{
+  // 全量类型检查基线（noEmit）。真正 emit 的配置是 tsconfig.host.json。
+  // module/moduleResolution 用 NodeNext：一是一份配置同时覆盖 host（tsc 直出 ESM）
+  // 与 client（esbuild 打包），二是相对 import 必须写 `.js` 后缀，产物不会错。
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "isolatedModules": true,
+    // client 侧用 TSX：react-jsx 是 automatic runtime，编译成 require("react/jsx-runtime")。
+    // 宿主的 static module table 已经提供这个 specifier，所以它必须是 external（见 build.mjs）。
+    "jsx": "react-jsx",
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "types": ["node"]
+  },
+  "include": ["src"]
+}

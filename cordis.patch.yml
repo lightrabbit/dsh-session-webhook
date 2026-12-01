@@ -1,0 +1,8 @@
+- insert:
+    - id: dsh-session-webhook
+      name: 'dsh-session-webhook'
+      config:
+        basePath: /api/session-inject
+        maxBodyBytes: 1048576
+        maxTextBytes: 65536
+        ratePerMinute: 60

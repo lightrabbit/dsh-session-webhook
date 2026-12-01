@@ -1,0 +1,16 @@
+{
+  // Host 侧构建：tsc 直出 ESM 到 lib/。
+  // 只在 src/host 下 emit，rootDir=src/host 保证 src/host/index.ts → lib/index.js，
+  // 其余模块平铺成 lib/*.js——`link:` 安装的 profile 只认这个路径，不能变。
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "lib": ["ES2023"],
+    "rootDir": "src/host",
+    "outDir": "lib",
+    "declaration": false,
+    "sourceMap": false,
+    "removeComments": false
+  },
+  "include": ["src/host/**/*.ts"]
+}

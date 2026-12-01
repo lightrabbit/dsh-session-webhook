@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session Webhook Endpoints",
+    "description": "Give a session named, revocable webhook URLs so external scripts, CI, and monitors can deliver one message into it."
+  }
+}
