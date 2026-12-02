@@ -27,7 +27,8 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { InjectError, fail } from './errors.js';
 import type { ErrorDetails } from './errors.js';
-import { hookView, normalizeMode, normalizeName, normalizeTags, type HookRecord, type HookStore } from './store.js';
+import { hookView, normalizeFormat, normalizeHookBodyLimit, normalizeMode, normalizeName, normalizeTags, type HookRecord, type HookStore } from './store.js';
+import type { RawPayloadStore } from './payload.js';
 import type { RuntimeConfig } from './bases.js';
 import type { Logger } from './types.js';
 import type { UrlFiles } from './urlfile.js';
@@ -116,6 +117,8 @@ export interface WebhookToolsOptions {
     getConfig: () => RuntimeConfig;
     /** 现取 urlFile 管理器（defaultBase 变了会换实例）。 */
     getUrlFiles: () => UrlFiles;
+    /** raw 载荷管理器；revoke 时清理该端点的载荷目录。 */
+    payloads?: RawPayloadStore | null;
     logger?: Logger | null;
 }
 
@@ -138,6 +141,9 @@ interface ToolEndpointView {
     sessionId: string;
     name: string;
     mode: string;
+    format: string;
+    /** 该端点的请求体上限；缺省表示跟随全局。 */
+    maxBodyBytes?: number;
     tags: string[];
     enabled: boolean;
     maskedUrl: string;
@@ -164,18 +170,22 @@ function endpointView(hook: HookRecord): ToolEndpointView {
         sessionId: view.sessionId,
         name: view.name,
         mode: view.defaultMode,
+        format: view.format,
+        ...(view.maxBodyBytes === undefined ? {} : { maxBodyBytes: view.maxBodyBytes }),
         tags: [...view.tags],
         enabled: view.enabled,
         maskedUrl: view.maskedUrl,
     };
 }
 
-/** 端点公共字段的 schema 片段（create 与 list 共用）。 */
+/** 端点公共字段的 schema 片段（create 与 list 共用）。maxBodyBytes 可选（缺省=跟随全局）。 */
 function endpointFields(): {
     id: { type: 'string'; required: true };
     sessionId: { type: 'string'; required: true };
     name: { type: 'string'; required: true };
     mode: { type: 'string'; required: true };
+    format: { type: 'string'; required: true };
+    maxBodyBytes: { type: 'integer' };
     tags: { type: 'array'; items: { type: 'string' }; required: true };
     enabled: { type: 'boolean'; required: true };
     maskedUrl: { type: 'string'; required: true };
@@ -185,6 +195,8 @@ function endpointFields(): {
         sessionId: { type: 'string', required: true },
         name: { type: 'string', required: true },
         mode: { type: 'string', required: true },
+        format: { type: 'string', required: true },
+        maxBodyBytes: { type: 'integer' },
         tags: { type: 'array', items: { type: 'string' }, required: true },
         enabled: { type: 'boolean', required: true },
         maskedUrl: { type: 'string', required: true },
@@ -218,7 +230,7 @@ function listedEndpointFields() {
  * @returns 一次性的 disposer，撤销全部三个注册。
  */
 export function registerWebhookTools(options: WebhookToolsOptions): () => void {
-    const { tools, store, getConfig, getUrlFiles, logger } = options;
+    const { tools, store, getConfig, getUrlFiles, payloads, logger } = options;
 
     const create = defineTool({
         name: 'session_webhook_create',
@@ -226,7 +238,12 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
             + '不返回完整 URL）。端点的用途是让外部脚本（CI、监控、通知）向本会话投递一条消息：持有该 URL 即可投递，'
             + '但不能读会话、不能列/改其它端点。一个会话可以有多条端点，按 name 区分。'
             + '同名端点已存在时默认报 name-taken（错误里带 id 与打码地址）；传 reuse: true 可复用已有端点（created: false），'
-            + '复用不会修改它的标签/模式/创建者。本工具创建的端点（createdBy: agent）只能由本工具撤销，UI 建的需在界面撤销。'
+            + '复用不会修改它的标签/模式/格式/创建者。本工具创建的端点（createdBy: agent）只能由本工具撤销，UI 建的需在界面撤销。'
+            + 'format 选 envelope（默认）时外部脚本 POST 一个 {text, source?, mode?, idempotencyKey?} 的 JSON 信封；'
+            + '选 raw 时接受任意 content-type 与任意 body（GitHub/Slack 等 Schema 不可控的调用方用它），'
+            + '插件把请求原样字节落成本机文件（元数据 .json + 原始字节 .body），会话只收到一条含文件路径的事件通知，'
+            + '收到后用 jq/python3 按需读文件，避免大 payload 撑爆上下文。'
+            + 'maxBodyBytes 可为端点单独设请求体上限（字节，不小于 1024、不大于全局上限；缺省跟随全局）。'
             + '失败时返回的错误消息固定以 `[<稳定错误码>]` 开头（例如 `[ui-owned-endpoint]`、`[name-taken]`），可据此决定下一步（换名字 / 去界面撤销 / 重试）。',
         parameters: {
             name: {
@@ -243,7 +260,19 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
                 type: 'string',
                 enum: ['steer', 'queue', 'passive'],
                 description: '端点默认投递模式：steer 插话（最近步骤边界，空闲则立即开一轮）、queue 排队（下一整轮）、'
-                    + 'passive 静默（只进上下文，不唤醒）。默认 steer。',
+                    + 'passive 静默（只进上下文，不唤醒）。默认 steer。raw 端点也可以在 URL 上用 ?mode= 每次覆盖。',
+            },
+            format: {
+                type: 'string',
+                enum: ['envelope', 'raw'],
+                description: '端点格式。envelope（默认）：调用方 POST 固定 JSON 信封 {text,...}，消息正文就是 text；'
+                    + 'raw：接受任意 schema/任意 content-type（GitHub、Slack 等），请求原样字节落盘为两个本机文件，'
+                    + '会话收到的是含文件路径与 sha256 的事件通知（不含 URL/token）。发固定 schema 的外部系统选 raw。',
+            },
+            maxBodyBytes: {
+                type: 'integer',
+                description: '该端点自己的请求体上限（字节）。有效域：≥1024 且 ≤全局 maxBodyBytes（上限值见 list 的全局配置；'
+                    + '要接更大的文件需先让管理员在设置页抬高全局上限）。缺省跟随全局上限。',
             },
             reuse: {
                 type: 'boolean',
@@ -269,11 +298,14 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
             render: (_args, value) => [{
                 type: 'text',
                 text: value.created
-                    ? `已创建 webhook 端点「${value.endpoint.name}」（id: ${value.endpoint.id}，模式 ${value.endpoint.mode}，`
+                    ? `已创建 webhook 端点「${value.endpoint.name}」（id: ${value.endpoint.id}，模式 ${value.endpoint.mode}，格式 ${value.endpoint.format}，`
                         + `打码地址 ${value.endpoint.maskedUrl}）。完整 URL 已写到本机 urlFile（默认入口 ${value.defaultBase}）：`
                         + `${formatUrlFiles(value.urlFiles)}。把该文件内容交给外部脚本即可投递；撤销用 session_webhook_revoke。`
+                        + (value.endpoint.format === 'raw'
+                            ? '该端点是 raw 格式：任意 content-type/body 都会被原样落盘，会话收到的是含文件路径的通知。'
+                            : '')
                     : `已复用当前会话已有的 webhook 端点「${value.endpoint.name}」（id: ${value.endpoint.id}，`
-                        + `创建者见 list，模式 ${value.endpoint.mode}，打码地址 ${value.endpoint.maskedUrl}）。urlFile：`
+                        + `创建者见 list，模式 ${value.endpoint.mode}，格式 ${value.endpoint.format}，打码地址 ${value.endpoint.maskedUrl}）。urlFile：`
                         + `${formatUrlFiles(value.urlFiles)}。`,
             }],
         },
@@ -283,6 +315,7 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
                 const name = normalizeName(args.name);
                 const tags = normalizeTags(args.tags);
                 const defaultMode = normalizeMode(args.mode);
+                const format = normalizeFormat(args.format);
                 const config = getConfig();
                 const urlFiles = getUrlFiles();
                 // 先确认入口集合可解析（direct origin 现取）：取不到就别建端点，
@@ -308,6 +341,11 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
                         name,
                         tags,
                         defaultMode,
+                        format,
+                        // per-hook 上限受全局顶约束（要更大先抬全局）。
+                        ...(args.maxBodyBytes === undefined ? {} : {
+                            maxBodyBytes: normalizeHookBodyLimit(args.maxBodyBytes, config.limits.maxBodyBytes),
+                        }),
                         // UI 建的是 'ui'，工具建的是 'agent'；撤销权限按这个字段判定。
                         createdBy: 'agent',
                     });
@@ -319,7 +357,7 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
                 const written = await urlFiles.write(hook.id, urls);
                 const expected = Object.keys(urls).length;
                 if (Object.keys(written).length < expected) {
-                    logger?.warn?.(`[session-inject] 端点 ${hook.id} 的 urlFile 未全部写入（${Object.keys(written).length}/${expected}）`);
+                    logger?.warn?.(`[session-webhook] 端点 ${hook.id} 的 urlFile 未全部写入（${Object.keys(written).length}/${expected}）`);
                 }
                 return {
                     created,
@@ -360,7 +398,7 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
                 }
                 const lines = value.endpoints.map((endpoint) => {
                     const files = formatUrlFiles(endpoint.urlFiles);
-                    return `- ${endpoint.name}（id: ${endpoint.id}，${endpoint.mode}，${endpoint.createdBy} 建，`
+                    return `- ${endpoint.name}（id: ${endpoint.id}，${endpoint.mode}，${endpoint.format}，${endpoint.createdBy} 建，`
                         + `${endpoint.enabled ? '启用' : '停用'}，投递 ${endpoint.deliveryCount} 次`
                         + `${endpoint.lastStatus === null ? '' : `，最近 ${endpoint.lastStatus}`}）urlFile：${files}`;
                 });
@@ -434,13 +472,21 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
                         `端点「${hook.name}」由界面创建，工具不能撤销。请在会话菜单「Webhook 端点…」里删除它。`);
                 }
                 await store.revoke(hook.id);
-                // 端点已经删了（URL 立即失效）：urlFile 清理失败只告警，不让工具报「撤销失败」
+                // 端点已经删了（URL 立即失效）：urlFile / raw 载荷清理失败只告警，不让工具报「撤销失败」
                 // 诱导模型重试（重试只会拿到 unknown-endpoint）。
                 try {
                     await getUrlFiles().remove(hook.id);
                 } catch (error) {
                     const reason = error instanceof Error ? error.message : String(error);
-                    logger?.warn?.(`[session-inject] 端点 ${hook.id} 已撤销，但 urlFile 清理失败：${reason}`);
+                    logger?.warn?.(`[session-webhook] 端点 ${hook.id} 已撤销，但 urlFile 清理失败：${reason}`);
+                }
+                if (payloads !== undefined && payloads !== null) {
+                    try {
+                        await payloads.remove(hook.id);
+                    } catch (error) {
+                        const reason = error instanceof Error ? error.message : String(error);
+                        logger?.warn?.(`[session-webhook] 端点 ${hook.id} 已撤销，但 raw 载荷清理失败：${reason}`);
+                    }
                 }
                 return { revoked: true, id: hook.id, name: hook.name };
             });

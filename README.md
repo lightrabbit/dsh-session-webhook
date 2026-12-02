@@ -5,7 +5,17 @@
 > Delivery is addressed by the token inside the URL, so a link is a scoped capability and revoking
 > it is one delete. Endpoints are managed from the session "⋯" menu, from the Settings page, or by
 > the agent's own three tools (which can never name another session or reveal a full URL).
-> **中文是本文档的主语言**；英文只保留短摘要与代码/字段名。
+> Endpoints come in two formats: **envelope** (a fixed JSON contract) and **raw** (any
+> content-type and schema, stored verbatim to disk — for GitHub/Slack-style callers that cannot
+> shape their payloads). The plugin also ships a skill so agents learn this contract without
+> reading the source. **中文是本文档的主语言**；英文只保留短摘要与代码/字段名。
+
+> ### ⚠️ v0.3.0 破坏性变更（从 v0.2.x 升级必读）
+>
+> v0.3.0 把运行时标识从 `session-inject` 全面改名为 `session-webhook`：URL 路径前缀
+> `/api/session-inject` → `/api/session-webhook`、数据目录 `$DSH_HOME/session-inject/` →
+> `$DSH_HOME/session-webhook/`、管理 RPC 路由同步更名。**旧端点的 URL 会失效**（token
+> 不变，只换前缀）。迁移步骤见 [docs/MIGRATION-v0.2-to-v0.3.md](docs/MIGRATION-v0.2-to-v0.3.md)。
 
 ---
 
@@ -15,10 +25,10 @@
 
 ```bash
 dsh plugin --profile web add dsh-session-webhook        # 安装
-# 在会话「⋯」菜单 → Webhook 端点… 建一条端点，URL 落在 $DSH_HOME/session-inject/urls/<hookId>.url。
+# 在会话「⋯」菜单 → Webhook 端点… 建一条端点，URL 落在 $DSH_HOME/session-webhook/urls/<hookId>.url。
 curl -X POST -H 'Content-Type: application/json' \
   -d '{"text":"GitHub 仓库有 3 条新通知待处理","mode":"steer","source":"github-notify"}' \
-  "$(cat "$DSH_HOME/session-inject/urls/<hookId>.url")"
+  "$(cat "$DSH_HOME/session-webhook/urls/<hookId>.url")"
 ```
 
 **目录**：[它是什么](#它是什么) · [为什么 URL 即会话](#为什么url-即会话) · [安装](#安装) · [端点契约](#端点契约) · [错误码](#错误码) · [命名入口](#命名入口base-url) · [agent 工具面](#agent-工具面) · [管理面 RPC](#管理面web-ui--设置页用的-rpc) · [存储与文件权限](#存储与文件权限) · [威胁模型](#威胁模型与运维约束) · [主题与样式](#主题与样式) · [冷恢复与模型路由](#冷恢复会带上模型路由) · [明确不做](#明确不做的四件事) · [文档地图](#文档地图)
@@ -34,8 +44,8 @@ curl -X POST -H 'Content-Type: application/json' \
 > 幂等键与限流。一个负责「来一封就开一个新会话」，一个负责「给已有会话的收件箱投信」。
 >
 > **命名备注**：仓库名与包名是 `dsh-session-webhook`，但为了不打断已发放的链接与已落盘的数据，
-> 运行期标识仍沿用历史值（`basePath` 默认 `/api/session-inject`、数据目录
-> `$DSH_HOME/session-inject/`、locale 命名空间 `session-inject`、投递 `provider: "session-inject"`）。
+> 运行期标识仍沿用历史值（`basePath` 默认 `/api/session-webhook`、数据目录
+> `$DSH_HOME/session-webhook/`、locale 命名空间 `session-webhook`、投递 `provider: "session-webhook"`）。
 > 它们都是可配置或纯内部的，不影响对外语义。
 
 要点：
@@ -115,7 +125,13 @@ dsh plugin --profile web add file:./dsh-session-webhook
 
 ## 端点契约
 
-### `POST <basePath>/hooks/<token>`
+端点分两种格式（建端点时选定，`format` 字段）：
+
+- **envelope**（默认）：调用方能控制请求体时用，`POST` 一个固定 JSON 信封。
+- **raw**：调用方 schema 不可控（GitHub webhook、发往 Slack 式的固定 payload）时用；
+  任意 `content-type`、任意 body 原样落盘，会话收到的是含文件路径的事件通知。
+
+### `POST <basePath>/hooks/<token>`（envelope 格式）
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -126,6 +142,61 @@ dsh plugin --profile web add file:./dsh-session-webhook
 
 `content-type` 必须是 `application/json`；请求体上限 `maxBodyBytes`，文本上限 `maxTextBytes`
 （两者可被设置页覆盖，见「命名入口与配置来源」）。
+
+### `POST <basePath>/hooks/<token>`（raw 格式）
+
+raw 端点**不校验 content-type**、**不解析 body**（空 body 也接受）。因为调用方没法往
+payload 里加字段，请求级参数全部走 URL 查询串：
+
+| 查询参数 | 说明 |
+|---|---|
+| `?mode=steer\|queue\|passive` | 本次投递方式；缺省用端点 `defaultMode`（非法值 400） |
+| `?idempotencyKey=...` | 幂等键，语义与 envelope 相同（24h TTL、按端点隔离） |
+| `?wait=1` | 等「冷恢复 + 投递」做完再回（与 envelope 相同） |
+
+请求体上限是 `maxBodyBytes`——可以按端点覆盖（建端点时 `maxBodyBytes`，≥1024 且 ≤ 全局上限；
+要接更大的文件先在设置页抬全局上限）。
+
+**落盘与通知**是 raw 模式的核心行为：
+
+1. 每次投递在 `$DSH_HOME/session-webhook/raw/<hookId>/` 下写两个文件
+   （0600，原子写，在 HTTP 请求路径内同步完成——写失败回 5xx 让 GitHub 这类调用方重试）：
+   - `<deliveryId>.json`：请求元数据。**含完整 path（含 token）与全部请求头原值**
+     （含 `X-Hub-Signature-256` 等签名头）——这是验签与取证的真相源，只在磁盘上。
+   - `<deliveryId>.body`：**原样字节**，不解析、不转码；GitHub HMAC 验签以它为输入，
+     JSON body 直接 `jq` 可读。
+2. 会话收到的通知**只有事件描述与文件位置**：method、content-type、字节数、事件头白名单
+   （`x-github-event` / `x-gitlab-event` / `x-event-key`）的值、两个文件的绝对路径、
+   sha256 前 12 位与 deliveryId。**不含 URL/token**（token 在 path 里，而消息会发给模型供应商），
+   也不含任何 body 内容——大 payload 不会撑爆上下文，agent 用 `jq` 按需读：
+
+```text
+[webhook: gh-notify] (raw)
+收到原始投递：POST，application/json，2389 字节。
+event: x-github-event=push
+载荷已存本机：元数据 $DSH_HOME/session-webhook/raw/wh_xxx/dl_yyy.json；原始字节 …/dl_yyy.body（sha256=0f3a…，2389 字节）。
+用 jq / python3 按需读取所需字段，勿整读大文件进上下文。deliveryId=dl_yyy。
+```
+
+3. 其余请求头（含签名头）在通知里**只出现名字**，值只在磁盘元数据里。
+4. 留存策略：TTL（默认 72h，`rawRetentionHours`）+ 每端点上限（默认 200 条，
+   `rawFilesPerHook`），每次 raw 投递惰性清扫 + 重启时全量清扫；撤销端点删除整个载荷目录。
+   收到通知后尽快处理或摘录关键字段，别指望文件永远在。
+
+### 权限档与沙箱（raw 载荷的读面）
+
+DSH 的沙箱三档（`read-only` / `workspace-write` / `danger-full-access`）**只管控写效果，不限制读**：
+
+| 档位 | 读载荷 | 写/删载荷 |
+|---|---|---|
+| `read-only` | ✅ | ❌ |
+| `workspace-write` | ✅ | ❌（`$DSH_HOME` 在工作区外；清理完全靠 TTL 清扫器） |
+| `danger-full-access` | ✅ | 可以，但约定不删（交给清扫器） |
+
+载荷写入与清扫都发生在 host 进程（不受会话沙箱影响）；路径里的 hookId/deliveryId 不可猜，
+构成事实上的 capability；0600 挡住其他系统用户。`.body` 是原样字节，二进制载荷用
+`file`/`xxd`/python3 处理，别用文本工具整读。需要把载荷放进会话工作区（如远端 SSH 会话要读）
+时，管理员可在 YAML 里用 `rawDir` 覆盖载荷目录。
 
 ### 三种投递方式（mode）
 
@@ -140,7 +211,8 @@ dsh plugin --profile web add file:./dsh-session-webhook
 
 ### 响应
 
-目标被确认为「可投递」之后立即返回 **202**：
+目标被确认为「可投递」之后立即返回 **202**（raw 端点多一个 `"format": "raw"` 字段；
+重复的幂等键多一个 `"duplicate": true`）：
 
 ```json
 { "ok": true, "deliveryId": "dl_...", "mode": "steer", "acceptedAt": "2026-10-27T03:10:11.482Z" }
@@ -151,7 +223,7 @@ dsh plugin --profile web add file:./dsh-session-webhook
 
 ### 消息形态与副作用
 
-会话日志里记录的是一个 `webhook` 来源的消息（`provider: "session-inject"`、`form: "notice"`、
+会话日志里记录的是一个 `webhook` 来源的消息（`provider: "session-webhook"`、`form: "notice"`、
 带一行有界摘要），所以 Web UI 把它渲染成「收到外部事件」的触发卡，**永远不会**显示成用户自己打的字。
 正文首行保留端点标签，模型与后来的读者都能看出是哪条端点投的：
 
@@ -165,12 +237,12 @@ GitHub 仓库有 3 条新通知待处理
 
 ### `GET <basePath>/hooks/<token>`
 
-单个端点的自述：`name` / `tags` / `defaultMode` / `enabled`、目标会话是否已归档，以及当前生效的限额。
-**不回显令牌**。
+单个端点的自述：`name` / `tags` / `defaultMode` / `format`（及 per-hook `maxBodyBytes`，
+有覆盖时才出现）/ `enabled`、目标会话是否已归档，以及当前生效的限额。**不回显令牌**。
 
 ### `GET <basePath>`
 
-一份**编译期常量**的能力表：`version` / `addressing` / `modes` / 限额。它不需要令牌即可访问，
+一份**编译期常量**的能力表：`version` / `addressing` / `modes` / `formats` / 限额。它不需要令牌即可访问，
 因此绝不能读注册表——端点名、标签、会话标题、会话 id、数量都算枚举泄漏。
 
 ## 错误码
@@ -214,15 +286,18 @@ GitHub 仓库有 3 条新通知待处理
 - id: dsh-session-webhook
   name: dsh-session-webhook
   config:
-    basePath: /api/session-inject     # 挂载前缀，不能是 /api 本身
+    basePath: /api/session-webhook     # 挂载前缀，不能是 /api 本身
     publicBaseUrls:
       direct: http://127.0.0.1:3080
       proxy: https://dsh.corp.example/dsh
     defaultBase: direct               # 缺省 direct
-    maxBodyBytes: 1048576
+    maxBodyBytes: 1048576             # 全局请求体上限；per-hook 覆盖只能在此顶内调
     maxTextBytes: 65536
     ratePerMinute: 60
     storeFile: /optional/hooks.json   # 可选：覆盖注册表路径
+    rawRetentionHours: 72             # v0.3：raw 载荷 TTL（小时，缺省 72）
+    rawFilesPerHook: 200              # v0.3：每端点保留的 raw 投递数（缺省 200）
+    rawDir: /optional/raw             # v0.3：可选：覆盖 raw 载荷目录（管理员级）
 ```
 
 字段与默认值的权威定义：`src/host/index.ts` 的 `Config` schema；工具输出 schema 与字段口径见
@@ -243,7 +318,7 @@ GitHub 仓库有 3 条新通知待处理
 
 ### 配置来源与优先级（三层，顺序确定）
 
-界面保存的配置写 **`$DSH_HOME/session-inject/settings.json`**（目录 0700、文件 0600、原子替换），
+界面保存的配置写 **`$DSH_HOME/session-webhook/settings.json`**（目录 0700、文件 0600、原子替换），
 **不写** profile 的 `cordis.patch.yml`。生效值按下面三层合并，**没有第四种可能**：
 
 ```text
@@ -258,7 +333,7 @@ GitHub 仓库有 3 条新通知待处理
 ### 设置页（改配置不需要手改 YAML）
 
 位置：**Settings → Webhook 端点**（注册在宿主的 `settings.section` 整页席位，
-id `session-inject.settings`，导航文案走 `session-inject` locale 命名空间）。
+id `session-webhook.settings`，导航文案走 `session-webhook` locale 命名空间）。
 
 能改的东西：
 
@@ -273,8 +348,8 @@ id `session-inject.settings`，导航文案走 `session-inject` locale 命名空
 ### urlFile（给外部脚本读的 URL 文件）
 
 ```text
-$DSH_HOME/session-inject/urls/<hookId>.url            ← default 入口（`cat` 惯用法）
-$DSH_HOME/session-inject/urls/<hookId>.<name>.url     ← 其余入口
+$DSH_HOME/session-webhook/urls/<hookId>.url            ← default 入口（`cat` 惯用法）
+$DSH_HOME/session-webhook/urls/<hookId>.<name>.url     ← 其余入口
 ```
 
 - 目录 **0700**、文件 **0600**、内容是一行完整 URL 加换行（`cat` / `$(cat …)` 都方便）。
@@ -291,9 +366,9 @@ profile 没组合 tools 服务时，插件照常启动，只是不注册这三�
 
 | 工具 | 作用 | 关键约束 |
 |---|---|---|
-| `session_webhook_create` | 为**当前会话**建端点并写 urlFile | 参数 `name`(必填) `tags?` `mode?` `reuse?`；同名默认报 `name-taken`（`details` 带 `hookId` + `maskedUrl`），`reuse:true` 则复用（`created:false`，不改已有配置）；返回 `maskedUrl` + `defaultBase` + `urlFiles` |
-| `session_webhook_list` | 列当前会话全部端点（含界面建的） | 返回 `id`/`name`/`mode`/`tags`/`enabled`/`createdBy`/`maskedUrl`/`lastUsedAt`/`lastStatus`/`deliveryCount`/`urlFiles`；不返回完整 URL |
-| `session_webhook_revoke` | 撤销一条端点并删 urlFile | `id` 与 `name` 二选一（schema 表达不了互斥，运行时校验）；**只能撤 `createdBy === 'agent'` 的**，界面建的回 `ui-owned-endpoint` 并提示去界面删 |
+| `session_webhook_create` | 为**当前会话**建端点并写 urlFile | 参数 `name`(必填) `tags?` `mode?` `format?` `maxBodyBytes?` `reuse?`；同名默认报 `name-taken`（`details` 带 `hookId` + `maskedUrl`），`reuse:true` 则复用（`created:false`，不改已有配置）；返回 `maskedUrl` + `defaultBase` + `urlFiles` + `format` |
+| `session_webhook_list` | 列当前会话全部端点（含界面建的） | 返回 `id`/`name`/`mode`/`format`/`maxBodyBytes`/`tags`/`enabled`/`createdBy`/`maskedUrl`/`lastUsedAt`/`lastStatus`/`deliveryCount`/`urlFiles`；不返回完整 URL |
+| `session_webhook_revoke` | 撤销一条端点并删 urlFile 与 raw 载荷目录 | `id` 与 `name` 二选一（schema 表达不了互斥，运行时校验）；**只能撤 `createdBy === 'agent'` 的**，界面建的回 `ui-owned-endpoint` 并提示去界面删 |
 
 设计上的三条硬约束：
 
@@ -309,14 +384,24 @@ profile 没组合 tools 服务时，插件照常启动，只是不注册这三�
 三个工具的 `output.schema` 与错误 `details` 字段口径以 `docs/TOOL-CONTRACT.md` 与
 `src/host/tools.ts` 为准。
 
+### 插件自带的 skill（v0.3）
+
+插件在 `apply()` 时向 `ctx.skills` 注册一条 `dsh-session-webhook` skill（没有 skills 服务的
+profile 自动跳过）。它把上面这套契约浓缩成一份模型可读的操作指南：三工具速查、envelope vs raw
+选型、raw 通知的读载荷姿势（`jq '.field' <dir>/<deliveryId>.body`、sha256 校验、二进制用
+`file`/`xxd`）、安全纪律（**URL/token 不进会话、不整读大 payload**）、留存约束与投递模式选择。
+
+目的是省 token：agent 不需要为了理解插件行为去读一遍源码，`skill dsh-session-webhook`
+一次加载即得全部稳定契约。skill 正文是内嵌常量，随插件版本走，没有独立的磁盘文件。
+
 ## 管理面（Web UI / 设置页用的 RPC）
 
 投递路由走 `webServer.register`（prefix，无鉴权、靠 URL 令牌）；管理路由是共享 `/api` 通道上的
 **一条精确 Fetch 路由**，由 Connection 用浏览器 cookie 准入：
 
 ```text
-POST /api/session-inject-rpc
-{ "type": "client-request", "rpcId": "…", "method": "session-inject-rpc",
+POST /api/session-webhook-rpc
+{ "type": "client-request", "rpcId": "…", "method": "session-webhook-rpc",
   "payload": { "method": "hooks/list", "payload": { "sessionId": "…" } } }
 ```
 
@@ -347,7 +432,7 @@ POST /api/session-inject-rpc
   "effective": { "publicBaseUrls": {"direct": "http://127.0.0.1:3080", "proxy": "https://dsh.example/dsh"},
                  "defaultBase": "direct", "limits": {"…": 0} },
   "directOrigin": "http://127.0.0.1:3080",
-  "basePath": "/api/session-inject"
+  "basePath": "/api/session-webhook"
 }
 ```
 
@@ -359,12 +444,14 @@ POST /api/session-inject-rpc
 
 | 路径 | 权限 | 内容 |
 |---|---|---|
-| `$DSH_HOME/session-inject/hooks.json` | 0600 | 端点记录 + **明文令牌** + 投递流水（tmp+rename 原子写、带版本号） |
-| `$DSH_HOME/session-inject/settings.json` | 0600（目录 0700） | 设置页保存的入口 / 限额覆盖层 |
-| `$DSH_HOME/session-inject/urls/*.url` | 0600（目录 0700） | 每个入口一行完整 URL |
+| `$DSH_HOME/session-webhook/hooks.json` | 0600 | 端点记录（含 `format`/`maxBodyBytes`）+ **明文令牌** + 投递流水（tmp+rename 原子写、带版本号） |
+| `$DSH_HOME/session-webhook/settings.json` | 0600（目录 0700） | 设置页保存的入口 / 限额覆盖层 |
+| `$DSH_HOME/session-webhook/urls/*.url` | 0600（目录 0700） | 每个入口一行完整 URL |
+| `$DSH_HOME/session-webhook/raw/<hookId>/` | 0600（目录 0700） | raw 端点的载荷：`<deliveryId>.json`（元数据，含完整 path 与请求头原值）+ `<deliveryId>.body`（原样字节）；TTL 72h / 每端点 200 条，惰性 + 重启清扫 |
 
 `hooks.json` 存明文令牌，与 `$DSH_HOME/.credentials.yaml` 同一威胁模型：能读这个文件的人本来
-就能直接调 Host。**请保持 `$DSH_HOME` 不对其他用户开放。**
+就能直接调 Host。**请保持 `$DSH_HOME` 不对其他用户开放。** raw 载荷目录同理——元数据里是
+请求的完整原样记录（含签名头），也是取证真相源。
 
 ## 威胁模型与运维约束
 

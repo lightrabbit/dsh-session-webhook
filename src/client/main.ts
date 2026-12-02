@@ -59,7 +59,7 @@ import {
 import { STYLES, installStyles } from './styles.js';
 
 /** 客户端 locale 命名空间（与 host 侧 locale/*.json 的 meta 同源）。 */
-const NS = 'session-inject';
+const NS = 'session-webhook';
 
 /**
  * 弹层基础文案（新增的 createdBy / 多入口路径文件文案在 `dialog.ts` 的
@@ -76,6 +76,13 @@ const DIALOG_BASE = {
         'dialog.namePlaceholder': 'Name (e.g. github-notify)',
         'dialog.tagsPlaceholder': 'Tags, comma separated',
         'dialog.modeLabel': 'Default delivery mode',
+        'dialog.formatLabel': 'Delivery format',
+        'format.envelope.label': 'Envelope',
+        'format.envelope.hint': 'Caller POSTs a fixed JSON envelope {text, source?, mode?, idempotencyKey?}; the text becomes the message body.',
+        'format.raw.label': 'Raw',
+        'format.raw.hint': 'Accepts any content-type and schema (GitHub/Slack-style callers). The request is stored verbatim as local files; the session receives an event notice with file paths instead of the body.',
+        'dialog.bodyLimitLabel': 'Request body limit',
+        'dialog.bodyLimitPlaceholder': 'bytes, ≥1024 and ≤ the global max',
         'mode.steer.label': 'Steer',
         'mode.steer.hint': 'Join at the nearest step boundary; an idle session starts a turn now. Use it when this must be handled immediately.',
         'mode.queue.label': 'Queue',
@@ -113,6 +120,13 @@ const DIALOG_BASE = {
         'dialog.namePlaceholder': '名称（例如 github-notify）',
         'dialog.tagsPlaceholder': '标签，用逗号分隔',
         'dialog.modeLabel': '默认投递方式',
+        'dialog.formatLabel': '投递格式',
+        'format.envelope.label': '结构化',
+        'format.envelope.hint': '调用方 POST 固定的 JSON 信封 {text, source?, mode?, idempotencyKey?}，text 就是消息正文。',
+        'format.raw.label': 'raw',
+        'format.raw.hint': '接受任意 content-type 与任意 schema（GitHub/Slack 这类固定格式的调用方）。请求原样落盘为本机文件，会话收到的是含文件路径的事件通知，而不是正文。',
+        'dialog.bodyLimitLabel': '请求体上限',
+        'dialog.bodyLimitPlaceholder': '字节，≥1024 且 ≤ 全局上限',
         'mode.steer.label': '插话',
         'mode.steer.hint': '在会话当前这一步结束时插入；会话空闲就直接开始新一轮。适合「现在就得处理」。',
         'mode.queue.label': '排队',
@@ -230,14 +244,14 @@ export function apply(ctx: ClientContext): void {
     ctx.effect(() => ctx.locale.register(NS, {
         en: { ...DIALOG_BASE.en, ...DIALOG_LOCALE.en, ...SETTINGS_LOCALE.en },
         zh: { ...DIALOG_BASE.zh, ...DIALOG_LOCALE.zh, ...SETTINGS_LOCALE.zh },
-    }), 'session-inject: dictionaries');
+    }), 'session-webhook: dictionaries');
 
     const t = ctx.locale.bind(NS);
     const rpc = createRpc(ctx);
 
     ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register({
         name: 'sidebar.workspaces.session.menu.item',
-        id: 'session-inject.webhook',
+        id: 'session-webhook.webhook',
         order: 460,
         locale: NS,
         inject: () => ({ openWebhooks: openDialog }),
@@ -245,7 +259,7 @@ export function apply(ctx: ClientContext): void {
 
     ctx.slots.inject('shell.overlay', () => ctx.slots.register({
         name: 'shell.overlay',
-        id: 'session-inject.dialog',
+        id: 'session-webhook.dialog',
         order: 20,
         locale: NS,
         inject: () => ({ rpc }),

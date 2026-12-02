@@ -265,5 +265,5 @@ export function installStyles(ctx: EffectContext): void {
         tag.textContent = STYLES;
         document.head.appendChild(tag);
         return () => { tag.remove(); };
-    }, 'session-inject: stylesheet');
+    }, 'session-webhook: stylesheet');
 }

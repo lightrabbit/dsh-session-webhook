@@ -3,8 +3,8 @@
  *
  * 布局（docs/DESIGN.md §4）：
  *
- *   $DSH_HOME/session-inject/urls/<hookId>.url          ← default 入口（`cat` 惯用法）
- *   $DSH_HOME/session-inject/urls/<hookId>.<name>.url   ← 其余入口
+ *   $DSH_HOME/session-webhook/urls/<hookId>.url          ← default 入口（`cat` 惯用法）
+ *   $DSH_HOME/session-webhook/urls/<hookId>.<name>.url   ← 其余入口
  *
  * 目录 0700、文件 0600、内容是一行完整 URL（末尾带换行，`cat`/`$(cat …)` 都方便）。
  * 这些文件是**消费方接口**，不是秘密的唯一副本：令牌本身在 hooks.json 里，
@@ -294,12 +294,12 @@ export class UrlFiles {
     /** 校验端点 id 形态，阻止把任意字符串当文件名用。 */
     #assertHookId(hookId: string): void {
         if (!HOOK_ID_PATTERN.test(hookId)) {
-            throw new Error(`session-inject: 非法的端点 id ${JSON.stringify(hookId)}`);
+            throw new Error(`session-webhook: 非法的端点 id ${JSON.stringify(hookId)}`);
         }
     }
 
     #warn(message: string): void {
-        this.#logger?.warn?.(`[session-inject] ${message}`);
+        this.#logger?.warn?.(`[session-webhook] ${message}`);
     }
 }
 

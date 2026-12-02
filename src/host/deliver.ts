@@ -322,7 +322,7 @@ export function buildMessage(
         content: [{ type: 'text', text: `${label}\n${text}` }],
         source: {
             kind: 'webhook',
-            provider: 'session-inject',
+            provider: 'session-webhook',
             source: hook.id,
             deliveryId: deliveryId ?? hook.id,
             ruleId: hook.id,
@@ -342,4 +342,88 @@ export function deliver(agent: LiveAgent, mode: DeliveryMode, message: Message):
     if (mode === 'queue') agent.followup(message);
     else if (mode === 'passive') agent.inject(message);
     else agent.steer(message);
+}
+
+/**
+ * raw 投递里允许把**值**放进通知消息的请求头白名单。
+ *
+ * 只收「事件类型」类头部：值短、无凭据、足以让模型不看文件就知道发生了什么。
+ * 其余请求头（含 GitHub 的签名头、Slack 的鉴权头）一律只在磁盘 envelope 里给值；
+ * 通知里最多出现名字（见 buildRawMessage）。
+ */
+export const RAW_EVENT_HEADERS = Object.freeze([
+    'x-github-event',
+    'x-gitlab-event',
+    'x-event-key',
+] as const);
+
+/** buildRawMessage 的输入：载荷落盘结果 + 请求侧的描述信息。 */
+export interface RawNoticeInput {
+    /** 端点记录（名字进标签）。 */
+    hook: Pick<HookRecord, 'id' | 'name'>;
+    /** 请求方法（如 POST）。 */
+    method: string;
+    /** content-type 原样（空串表示未带）。 */
+    contentType: string;
+    /** body 字节数。 */
+    bodyBytes: number;
+    /** body 是否无法按 UTF-8 解码（二进制载荷）。 */
+    binary: boolean;
+    /** 事件头（已按白名单过滤，键→值）。 */
+    eventHeaders: Readonly<Record<string, string>>;
+    /** 其余请求头的名字列表（只有名字，没有值）。 */
+    otherHeaderNames: readonly string[];
+    /** 落盘结果（两个文件的路径与 sha256）。 */
+    stored: { metaFile: string; bodyFile: string; sha256: string };
+    /** 投递 id。 */
+    deliveryId: string;
+}
+
+/**
+ * 构造 raw 投递的目标会话消息：事件描述 + 载荷位置，不进任何 body 内容。
+ *
+ * 与 buildMessage 的关键差异：通知里**没有请求正文**，也没有 URL/token——
+ * token 在 URL path 里，而这条消息会发给模型供应商。磁盘上的 envelope
+ * （0600）才有完整 path 与全部请求头；消息里只给 method、content-type、
+ * 字节数、事件头白名单的值、两个文件的绝对路径、sha256 前缀与 deliveryId，
+ * 让模型自己用 jq/python3 按需去读，避免大 payload 撑爆上下文。
+ *
+ * @param input 见 RawNoticeInput。
+ */
+export function buildRawMessage(input: RawNoticeInput): Message {
+    const { hook, method, contentType, bodyBytes, binary, stored, deliveryId } = input;
+    const eventLines = Object.entries(input.eventHeaders)
+        .map(([name, value]) => `${name}=${value}`);
+    const lines: string[] = [
+        `[webhook: ${hook.name}] (raw)`,
+        `收到原始投递：${method}${contentType === '' ? '' : `，${contentType}`}，${String(bodyBytes)} 字节${binary ? '（二进制载荷）' : ''}。`,
+    ];
+    if (eventLines.length > 0) {
+        lines.push(`event: ${eventLines.join('，')}`);
+    }
+    if (input.otherHeaderNames.length > 0) {
+        lines.push(`其余请求头（值见元数据文件）：${input.otherHeaderNames.join('、')}`);
+    }
+    lines.push(
+        `载荷已存本机：元数据 ${stored.metaFile}；原始字节 ${stored.bodyFile}（sha256=${stored.sha256.slice(0, 12)}，${String(bodyBytes)} 字节）。`,
+        `用 jq / python3 按需读取所需字段，勿整读大文件进上下文。deliveryId=${deliveryId}。`,
+    );
+    const text = lines.join('\n');
+    const summaryParts = [
+        hook.name,
+        method,
+        ...Object.entries(input.eventHeaders).map(([name, value]) => `${name}=${value}`),
+    ];
+    return createUserMessage({
+        content: [{ type: 'text', text }],
+        source: {
+            kind: 'webhook',
+            provider: 'session-webhook',
+            source: hook.id,
+            deliveryId,
+            ruleId: hook.id,
+            form: 'notice',
+            summary: boundContextSummary(summaryParts.join(' ')),
+        },
+    });
 }

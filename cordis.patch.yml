@@ -2,7 +2,7 @@
     - id: dsh-session-webhook
       name: 'dsh-session-webhook'
       config:
-        basePath: /api/session-inject
+        basePath: /api/session-webhook
         maxBodyBytes: 1048576
         maxTextBytes: 65536
         ratePerMinute: 60

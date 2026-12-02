@@ -10,7 +10,7 @@ cd dsh-session-webhook
 git log --oneline | head -5
 git status --short
 # 记住：线上正在给审计会话投递，reload 会打断进行中的回合，挑空档做
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/api/session-inject   # 期望 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/api/session-webhook   # 期望 200
 ```
 
 ## 1. 静态门禁
@@ -31,9 +31,9 @@ ls -l lib/index.js lib/client.js client.js
 ```bash
 dsh plugin --profile web remove dsh-session-webhook
 dsh plugin --profile web add ./dsh-session-webhook
-# 期望：插件重新激活；日志里出现 session-inject ready 行
-tail -20 ~/.dsh/web.log | grep -i "session-inject"
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/api/session-inject   # 期望 200
+# 期望：插件重新激活；日志里出现 session-webhook ready 行
+tail -20 ~/.dsh/web.log | grep -i "session-webhook"
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/api/session-webhook   # 期望 200
 ```
 
 失败即回滚：`git revert` 对应提交 → 重装 → 复跑第 1 步。
@@ -57,7 +57,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/api/session-injec
 ## 4. 投递闭环（真机）
 
 ```bash
-URL=$(cat ~/.dsh/session-inject/urls/<hookId>.url)
+URL=$(cat ~/.dsh/session-webhook/urls/<hookId>.url)
 curl -s -X POST "$URL" -H 'content-type: application/json' \
   -d '{"text":"验收测试：无需处理","source":"lead-verify"}'
 # 期望 202；随后会话日志出现 user/message，source.kind = 'webhook'
@@ -65,7 +65,7 @@ curl -s -X POST "$URL" -H 'content-type: application/json' \
 
 断言点：
 - [ ] 会话确实开始处理（日志有 `turn/start`）
-- [ ] `source.kind === 'webhook'`、`provider === 'session-inject'`、`summary` ≤120
+- [ ] `source.kind === 'webhook'`、`provider === 'session-webhook'`、`summary` ≤120
 - [ ] 冷恢复路径（目标会话当时不 live）不再出现 `prompt variable "{{model}}" has no value`
 
 ## 5. 设置页（浏览器）
@@ -78,7 +78,7 @@ curl -s -X POST "$URL" -H 'content-type: application/json' \
 - [ ] 页面出现，标题与 locale 一致（中文）
 - [ ] 显示三层配置（YAML / 界面覆盖 / 生效值），`direct` 显示监听地址
 - [ ] 新增一个入口（如 `proxy = https://example.test/dsh`）→ 保存 → 重新加载后仍在
-- [ ] 保存后 `~/.dsh/session-inject/settings.json` 内容符合预期，且 **YAML 未被改写**
+- [ ] 保存后 `~/.dsh/session-webhook/settings.json` 内容符合预期，且 **YAML 未被改写**
 - [ ] 非法输入（URL 非法 / 默认入口不存在）在本地被拦，中文错误
 - [ ] 样式仍是宿主 token（无字面色），控件高度 36px
 
@@ -86,7 +86,7 @@ curl -s -X POST "$URL" -H 'content-type: application/json' \
 
 ```bash
 # 在 settings.json 里加一个新入口 → remove/add reload → 检查所有端点都多出该入口的文件
-ls ~/.dsh/session-inject/urls/
+ls ~/.dsh/session-webhook/urls/
 # 删掉某个入口 → reload → 对应文件消失，其余不受影响
 ```
 
@@ -98,7 +98,6 @@ ls ~/.dsh/session-inject/urls/
 - [ ] 宿主其它路由未受影响（管理 RPC 通道 `/api` 正常）
 
 ## 7.5 验收结果（2026-10-28 23:52–00:11，Lead 执行）
-
 | 项 | 结果 | 证据 |
 |---|---|---|
 | `npm run check` 前置 | ✅ | host 45 / client 35 / tsc 0 error |
@@ -156,3 +155,70 @@ ls ~/.dsh/session-inject/urls/
 - [ ] 删除根 `client.js`（旧产物路径，reload 验证通过后）
 - [ ] 更新 `docs/DESIGN.md` 的"已验证/未验证"表
 - [ ] 向用户/协调方回执：落盘位置、验证了什么、**没验证什么**、怎么回滚
+
+## 9. v0.3 追加验收（raw 投递 + skill + 改名迁移）
+
+### 9.1 静态门禁
+
+```bash
+npm run check   # 期望 host 61 / client 42 / health 9 全绿
+# 改名零残留断言（源码/脚本/文档里不再有 session-inject；MIGRATION 文档里允许出现旧名）
+! grep -rn "session-inject" src/ scripts/ locale/ package.json cordis.patch.yml
+grep -c "session-inject" docs/MIGRATION-v0.2-to-v0.3.md README.md   # 仅迁移/破坏性变更说明里出现
+```
+
+### 9.2 本机迁移（按 MIGRATION 文档，reload 窗口内执行）
+
+```bash
+# 0. 改动前快照：记下在役端点数量与流水条数（供迁移后对比），数据在 ~/.dsh/session-inject/
+# 1. 卸载插件（dsh plugin --profile web remove dsh-session-webhook）
+# 2. mv ~/.dsh/session-inject ~/.dsh/session-webhook
+# 3. 更新 profile patch 里 basePath: /api/session-inject → /api/session-webhook
+# 4. 重装插件（remove/add 或按维护者安排的重启窗口）
+# 5. 验证：
+curl -s http://127.0.0.1:3080/api/session-webhook | grep -o '"formats":\[[^]]*\]'   # 期望 ["envelope","raw"]
+ls ~/.dsh/session-webhook/urls/ | wc -l    # 期望等于第 0 步记下的端点数量（urlFile 已按新前缀重写）
+# 6. 外部脚本引用：按 urls/ 的 hookId 对照端点名，逐一确认调用方已换新 URL
+```
+
+断言点：
+- [ ] 迁移后 `hooks.json` 在新目录、端点数量与迁移前一致、各端点 token 未变、投递幂等键未丢
+- [ ] 旧目录消失；`settings.json`/`urls/` 随迁
+- [ ] 旧前缀 `/api/session-inject/hooks/<token>` 返回 404（确认断链），新前缀 200/202
+- [ ] 回滚演练（可选）：目录 mv 回 + profile patch 改回 + git revert → v0.2 行为恢复
+
+### 9.3 raw 投递闭环（真机）
+
+```bash
+URL=$(cat ~/.dsh/session-webhook/urls/<rawHookId>.url)
+# JSON：
+curl -s -X POST "$URL" -H 'content-type: application/json' -H 'x-github-event: push' \
+  -d '{"action":"opened","number":1}'    # 期望 202 {format:"raw"}
+# form：
+curl -s -X POST "$URL" -H 'content-type: application/x-www-form-urlencoded' -d 'a=1'
+# 会话里检查通知消息 → 找到 deliveryId → 磁盘：
+jq '.sha256' ~/.dsh/session-webhook/raw/<hookId>/<deliveryId>.json
+jq '.action' ~/.dsh/session-webhook/raw/<hookId>/<deliveryId>.body    # 期望 "opened"
+sha256sum ~/.dsh/session-webhook/raw/<hookId>/<deliveryId>.body       # 与 sha256 一致
+```
+
+断言点：
+- [ ] 通知消息含两个文件路径、sha256 前缀、`x-github-event=push`；**不含 token、不含 body 内容**
+- [ ] `.json` 元数据含完整 path（含 token）与 `x-hub-signature` 类请求头原值
+- [ ] `.body` 与请求字节一致（sha256 校验）；form 投递同样落盘
+- [ ] `?mode=queue` 生效；`?idempotencyKey=` 重复投递回 duplicate；`?mode=telepathy` 400
+- [ ] envelope 端点回归：`content-type: text/plain` 仍 415；`text` 投递照常
+- [ ] 撤销 raw 端点 → `raw/<hookId>/` 目录消失
+- [ ] per-hook `maxBodyBytes`：设 1024 后发 2048 字节 → 413
+
+### 9.4 skill 注册
+
+- [ ] 新会话或本会话的 skill 目录里出现 `dsh-session-webhook`
+- [ ] `skill dsh-session-webhook` 加载成功，正文含工具速查/raw 读法/安全纪律
+- [ ] 没有 skills 服务的 profile（headless 按需验证）启动不报错、日志有跳过行
+
+### 9.5 回归（v0.2 能力不许退化）
+
+- [ ] envelope 投递、幂等、限流、冷恢复（含 preset/模型路由修复）全部照旧
+- [ ] 管理面 RPC（`/api/session-webhook-rpc`）与设置页正常
+- [ ] 宿主其它路由未受影响

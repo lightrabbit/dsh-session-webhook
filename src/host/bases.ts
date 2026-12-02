@@ -9,7 +9,7 @@
  *   1. 校验：名称、URL、默认入口、限额（错误码供设置页与工具复用）；
  *   2. `BaseResolver`：把「显式入口 + 隐式 direct」解析成完整的入口集合与 URL；
  *   3. `RuntimeConfig`：插件激活时的生效快照，`config/set` 成功后可原地替换；
- *   4. `SettingsStore`：`$DSH_HOME/session-inject/settings.json` 的原子读写。
+ *   4. `SettingsStore`：`$DSH_HOME/session-webhook/settings.json` 的原子读写。
  *
  * direct 入口的 origin 必须**用时现取**：`webServer.getOrigin()` 在监听端口绑定前
  * 会抛错，原实现把它 catch 成空串缓存，会静默产出相对路径 URL——这正是本模块
@@ -95,7 +95,7 @@ export interface ConfigView {
     directOrigin: string | null;
     /** `directOrigin` 为 null 时的原因（中文）。 */
     directError?: string;
-    /** 投递路由前缀（如 `/api/session-inject`）。 */
+    /** 投递路由前缀（如 `/api/session-webhook`）。 */
     basePath: string;
 }
 
@@ -542,7 +542,7 @@ export interface SettingsStoreOptions {
 }
 
 /**
- * 设置页写入的持久化层：`$DSH_HOME/session-inject/settings.json`。
+ * 设置页写入的持久化层：`$DSH_HOME/session-webhook/settings.json`。
  *
  * 为什么自存文件而不是 `ctx.configEditor.edit`：后者写的是 profile patch YAML，
  * 且入口的普通字段一变，Loader 会**重挂载插件**（volatile-only 才就地更新）。
@@ -591,14 +591,14 @@ export class SettingsStore {
         try {
             document = JSON.parse(text);
         } catch {
-            throw new Error(`session-inject: ${this.#file} 不是合法 JSON`);
+            throw new Error(`session-webhook: ${this.#file} 不是合法 JSON`);
         }
         if (document === null || typeof document !== 'object' || Array.isArray(document)) {
-            throw new Error(`session-inject: ${this.#file} 的形状不受支持`);
+            throw new Error(`session-webhook: ${this.#file} 的形状不受支持`);
         }
         const record = document as Record<string, unknown>;
         if (record.version !== SETTINGS_VERSION) {
-            throw new Error(`session-inject: ${this.#file} 的版本不受支持（期望 ${SETTINGS_VERSION}）`);
+            throw new Error(`session-webhook: ${this.#file} 的版本不受支持（期望 ${SETTINGS_VERSION}）`);
         }
         const layer: ConfigLayerView = {};
         if (record.publicBaseUrls !== undefined) layer.publicBaseUrls = normalizePublicBaseUrls(record.publicBaseUrls);
@@ -649,7 +649,7 @@ export class SettingsStore {
         const run = this.#writes.then(operation);
         this.#writes = run.catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error);
-            this.#logger?.warn?.(`[session-inject] 设置文件写入失败：${message}`);
+            this.#logger?.warn?.(`[session-webhook] 设置文件写入失败：${message}`);
         });
         await run;
     }

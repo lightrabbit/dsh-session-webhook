@@ -30,7 +30,7 @@ export interface InjectConfigInput {
     readonly maxBodyBytes?: number;
     readonly maxTextBytes?: number;
     readonly ratePerMinute?: number;
-    /** 覆盖注册表文件路径（默认 `$DSH_HOME/session-inject/hooks.json`）。 */
+    /** 覆盖注册表文件路径（默认 `$DSH_HOME/session-webhook/hooks.json`）。 */
     readonly storeFile?: string;
 }
 

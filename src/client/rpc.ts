@@ -12,12 +12,12 @@
  */
 
 /** 管理 RPC 的路由端点；与 Host 侧 control.ts 的 `ROUTE_PATH` 一致。 */
-export const RPC_ENDPOINT = 'session-inject-rpc';
+export const RPC_ENDPOINT = 'session-webhook-rpc';
 
 /**
  * locale 绑定后的翻译函数形状。
  *
- * 由 `ctx.locale.bind('session-inject')` 产出；参数用 `{name}` 占位。
+ * 由 `ctx.locale.bind('session-webhook')` 产出；参数用 `{name}` 占位。
  */
 export type Translate = (key: string, params?: Record<string, string | number>) => string;
 
@@ -118,7 +118,7 @@ export function createRpc(ctx: ServiceLookup): RpcClient {
         if (!isConnection(connection)) {
             throw new RpcError(
                 'connection-unavailable',
-                'session-inject: the browser Connection service is unavailable',
+                'session-webhook: the browser Connection service is unavailable',
             );
         }
         // 一条精确 Fetch 路由承载全部管理方法；方法名随 payload 走。

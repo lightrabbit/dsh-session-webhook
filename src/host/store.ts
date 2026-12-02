@@ -1,7 +1,7 @@
 /**
  * 持久化注册表（HookStore）。
  *
- * 一份 JSON 文档落在 `$DSH_HOME/session-inject/hooks.json`，写入方式是同目录
+ * 一份 JSON 文档落在 `$DSH_HOME/session-webhook/hooks.json`，写入方式是同目录
  * tmp + rename（同文件系统内原子）且权限 0600；读全在内存，所有变更串行排在一
  * 条写链上，所以并发 HTTP 投递与管理 RPC 不会交错写。
  *
@@ -19,7 +19,7 @@ import type { Logger } from './types.js';
 export const STORE_VERSION = 1;
 /** 令牌随机字节数：32 字节 base64url 后 43 个字符。 */
 export const TOKEN_BYTES = 32;
-/** 令牌前缀，方便一眼认出这是 session-inject 的凭据。 */
+/** 令牌前缀，方便一眼认出这是 session-webhook 的凭据。 */
 export const TOKEN_PREFIX = 'si_';
 
 /** 三种投递方式（插话 / 排队 / 静默），顺序即 UI 展示顺序。 */
@@ -28,12 +28,21 @@ export const MODES = Object.freeze(['steer', 'queue', 'passive'] as const);
 /** 投递方式。 */
 export type DeliveryMode = (typeof MODES)[number];
 
+/** 两种端点格式：envelope（结构化 JSON 契约）/ raw（原样载荷落盘）。 */
+export const FORMATS = Object.freeze(['envelope', 'raw'] as const);
+
+/** 端点格式。 */
+export type HookFormat = (typeof FORMATS)[number];
+
 const MODE_SET: ReadonlySet<string> = new Set(MODES);
+const FORMAT_SET: ReadonlySet<string> = new Set(FORMATS);
 const NAME_MAX = 48;
 const TAGS_MAX = 6;
 const TAG_MAX = 20;
 const DELIVERY_TTL_MS = 24 * 60 * 60 * 1000;
 const DELIVERY_MAX = 4000;
+/** per-hook 请求体上限的下界（与全局 LIMIT_BOUNDS 的 min 一致）。 */
+const HOOK_BODY_BYTES_MIN = 1024;
 
 /** 端点创建者：界面建的是 `ui`，agent 工具建的是 `agent`（撤销权限按它判定）。 */
 export type CreatedBy = 'ui' | 'agent';
@@ -46,6 +55,10 @@ export interface HookRecord {
     tags: string[];
     token: string;
     defaultMode: DeliveryMode;
+    /** 端点格式（envelope / raw）；存量记录缺这个字段时归一成 `envelope`。 */
+    format: HookFormat;
+    /** 该端点自己的请求体上限（字节）；缺省表示跟随全局 maxBodyBytes。 */
+    maxBodyBytes?: number;
     enabled: boolean;
     /** 谁建的端点（`ui` / `agent`）；存量记录缺这个字段时归一成 `ui`。 */
     createdBy: CreatedBy;
@@ -73,6 +86,9 @@ export interface HookView {
     name: string;
     tags: string[];
     defaultMode: DeliveryMode;
+    format: HookFormat;
+    /** 该端点的请求体上限；undefined 表示跟随全局。 */
+    maxBodyBytes?: number;
     enabled: boolean;
     createdBy: CreatedBy;
     maskedUrl: string;
@@ -89,6 +105,10 @@ export interface CreateHookInput {
     name: unknown;
     tags?: unknown;
     defaultMode?: unknown;
+    /** 端点格式（envelope / raw）；省略按 envelope。 */
+    format?: unknown;
+    /** 端点自己的请求体上限；省略表示跟随全局。 */
+    maxBodyBytes?: unknown;
     /** 创建者；省略或不认识的值一律按 `ui`（浏览器管理面不传这个字段）。 */
     createdBy?: unknown;
 }
@@ -98,6 +118,8 @@ export interface HookPatch {
     name?: unknown;
     tags?: unknown;
     defaultMode?: unknown;
+    format?: unknown;
+    maxBodyBytes?: unknown;
     enabled?: unknown;
 }
 
@@ -127,6 +149,39 @@ function digest(token: string): string {
 /** 铸造一个不可猜的能力令牌。 */
 function mintToken(): string {
     return TOKEN_PREFIX + randomBytes(TOKEN_BYTES).toString('base64url');
+}
+
+/**
+ * 校验端点格式。
+ * @param value 任意 JSON 值。
+ * @param fallback 缺省时用的格式（默认 envelope）。
+ */
+export function normalizeFormat(value: unknown, fallback: HookFormat = 'envelope'): HookFormat {
+    if (value === undefined || value === null) return fallback;
+    if (typeof value !== 'string' || !FORMAT_SET.has(value)) {
+        throw fail(400, 'bad-request', `format 必须是 ${FORMATS.join('、')} 之一`);
+    }
+    return value as HookFormat;
+}
+
+/**
+ * 校验 per-hook 请求体上限。
+ *
+ * 上界是调用方传入的全局 maxBodyBytes：全局值是管理员定死的硬顶，端点只能
+ * 在顶内调；要接更大的文件，先由管理员在设置页 / YAML 把全局顶抬高。
+ * @param value 任意 JSON 值；undefined/null 表示「跟随全局」。
+ * @param globalMax 全局 maxBodyBytes（上界）。
+ * @returns 合法上限，或 undefined（跟随全局）。
+ */
+export function normalizeHookBodyLimit(value: unknown, globalMax: number): number | undefined {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'number' || !Number.isInteger(value)) {
+        throw fail(400, 'bad-request', 'maxBodyBytes 必须是整数（字节）');
+    }
+    if (value < HOOK_BODY_BYTES_MIN || value > globalMax) {
+        throw fail(400, 'bad-request', `maxBodyBytes 必须在 ${HOOK_BODY_BYTES_MIN} 与全局上限 ${globalMax} 之间（要更大请先抬高全局上限）`);
+    }
+    return value;
 }
 
 /**
@@ -186,6 +241,8 @@ export function hookView(hook: HookRecord): HookView {
         name: hook.name,
         tags: [...hook.tags],
         defaultMode: hook.defaultMode,
+        format: hook.format ?? 'envelope',
+        ...(hook.maxBodyBytes === undefined ? {} : { maxBodyBytes: hook.maxBodyBytes }),
         enabled: hook.enabled,
         createdBy: hook.createdBy ?? 'ui',
         maskedUrl: `${TOKEN_PREFIX}${hook.token.slice(TOKEN_PREFIX.length, TOKEN_PREFIX.length + 4)}…${hook.token.slice(-4)}`,
@@ -232,10 +289,10 @@ export class HookStore {
         try {
             document = JSON.parse(text);
         } catch {
-            throw new Error(`session-inject: ${this.file} 不是合法 JSON`);
+            throw new Error(`session-webhook: ${this.file} 不是合法 JSON`);
         }
         if (!isRecord(document) || document.version !== STORE_VERSION || !Array.isArray(document.hooks)) {
-            throw new Error(`session-inject: ${this.file} 的形状不受支持`);
+            throw new Error(`session-webhook: ${this.file} 的形状不受支持`);
         }
         for (const entry of document.hooks) {
             // 与原型一致：只校验 token/sessionId 两个键，其余字段按存量记录原样信任。
@@ -244,6 +301,9 @@ export class HookStore {
             // 存量记录没有 createdBy（任务书口径）：归一成 'ui'，这样下一次落盘就补齐，
             // 撤销权限判定也不会把老端点误判成 agent 建的。
             hook.createdBy = hook.createdBy === 'agent' ? 'agent' : 'ui';
+            // 同理：format 缺省归一成 'envelope'（v0.3 之前只有这一种格式）。
+            hook.format = hook.format === 'raw' ? 'raw' : 'envelope';
+            // maxBodyBytes 不归一：undefined 就是「跟随全局」的语义，落盘时保持缺省。
             this.#hooks.set(hook.id, hook);
             this.#byToken.set(digest(hook.token), hook.id);
         }
@@ -284,10 +344,12 @@ export class HookStore {
 
     /**
      * 建一个绑定到某会话的端点。
-     * @param input 会话 id、名称、可选标签与默认投递方式。
+     * @param input 会话 id、名称、可选标签、默认投递方式、格式与请求体上限。
+     * @param globalBodyMax 全局请求体上限（校验 per-hook 覆盖；undefined 表示本入口不校验，
+     *   调用方须自行归一 maxBodyBytes）。
      * @returns 新建的记录（含明文 token，只在进程内流转）。
      */
-    async create(input: CreateHookInput): Promise<HookRecord> {
+    async create(input: CreateHookInput, globalBodyMax?: number): Promise<HookRecord> {
         const sessionId = input.sessionId;
         if (typeof sessionId !== 'string' || sessionId.trim() === '') {
             throw fail(400, 'bad-request', 'sessionId 是必填项');
@@ -295,6 +357,10 @@ export class HookStore {
         const name = normalizeName(input.name);
         const tags = normalizeTags(input.tags);
         const defaultMode = normalizeMode(input.defaultMode);
+        const format = normalizeFormat(input.format);
+        const maxBodyBytes = input.maxBodyBytes === undefined || input.maxBodyBytes === null
+            ? undefined
+            : normalizeHookBodyLimit(input.maxBodyBytes, globalBodyMax ?? Number.MAX_SAFE_INTEGER);
         const createdBy: CreatedBy = input.createdBy === 'agent' ? 'agent' : 'ui';
         const clash = this.list(sessionId).find((hook) => hook.name === name);
         if (clash !== undefined) {
@@ -308,6 +374,8 @@ export class HookStore {
             tags,
             token,
             defaultMode,
+            format,
+            ...(maxBodyBytes === undefined ? {} : { maxBodyBytes }),
             enabled: true,
             createdBy,
             createdAt: new Date().toISOString(),
@@ -328,7 +396,7 @@ export class HookStore {
      * @param patch 只带要改的字段。
      * @returns 更新后的记录。
      */
-    async update(id: string, patch: HookPatch): Promise<HookRecord> {
+    async update(id: string, patch: HookPatch, globalBodyMax?: number): Promise<HookRecord> {
         const hook = this.#require(id);
         const next: HookRecord = { ...hook };
         if (patch.name !== undefined) {
@@ -339,6 +407,16 @@ export class HookStore {
         }
         if (patch.tags !== undefined) next.tags = normalizeTags(patch.tags);
         if (patch.defaultMode !== undefined) next.defaultMode = normalizeMode(patch.defaultMode);
+        if (patch.format !== undefined) next.format = normalizeFormat(patch.format);
+        if (patch.maxBodyBytes !== undefined) {
+            if (globalBodyMax === undefined) {
+                throw fail(400, 'bad-request', '本入口不支持修改 maxBodyBytes');
+            }
+            const limit = normalizeHookBodyLimit(patch.maxBodyBytes, globalBodyMax);
+            // 显式传 null = 清掉覆盖、回到跟随全局；与「字段不动」(undefined) 区分开。
+            if (limit === undefined) delete next.maxBodyBytes;
+            else next.maxBodyBytes = limit;
+        }
         if (patch.enabled !== undefined) {
             if (typeof patch.enabled !== 'boolean') throw fail(400, 'bad-request', 'enabled 必须是布尔值');
             next.enabled = patch.enabled;
@@ -458,7 +536,7 @@ export class HookStore {
             await rename(temporary, this.file);
         });
         this.#chain = run.catch((error: unknown) => {
-            this.#logger?.warn?.(`[session-inject] store write failed: ${error instanceof Error ? error.message : String(error)}`);
+            this.#logger?.warn?.(`[session-webhook] store write failed: ${error instanceof Error ? error.message : String(error)}`);
         });
         return run;
     }

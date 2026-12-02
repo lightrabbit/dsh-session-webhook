@@ -12,7 +12,7 @@
  *   node scripts/verify-host.mjs
  */
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -76,6 +76,8 @@ function makeHarness(options = {}) {
         logs: [],
         /** 被 apply 捕获的 agent 工具定义（tools 服务桩在 register 时写入）。 */
         toolDefs: [],
+        /** 被 apply 捕获的 skill 贡献（skills 服务桩在 register 时写入）。 */
+        skillsRegistered: [],
         /** 当前是否让 getOrigin() 抛错（模拟监听未绑定等宿主状态）。 */
         originFails: options.originError !== undefined,
         /** 冷恢复时 setup 回调被调用的次数（宿主要在发布 agent 之前 await 它）。 */
@@ -167,6 +169,12 @@ function makeHarness(options = {}) {
                     register: (definition) => { state.toolDefs.push(definition); return () => {}; },
                 };
             }
+            if (key === 'skills') {
+                if (options.skills === false) return undefined;
+                return {
+                    register: (skill) => { state.skillsRegistered.push(skill); return () => {}; },
+                };
+            }
             return undefined;
         },
         effect: (fn, label) => { state.effects.push({ label, dispose: fn() }); },
@@ -230,13 +238,13 @@ async function http(state, { method, path, body, headers = {} }) {
 async function rpc(state, method, payload) {
     const route = state.fetchRoutes[0];
     assert.ok(route, 'management fetch route registered');
-    assert.equal(route.path, '/api/session-inject-rpc');
-    const response = await route.fetch(new Request('http://localhost/api/session-inject-rpc', {
+    assert.equal(route.path, '/api/session-webhook-rpc');
+    const response = await route.fetch(new Request('http://localhost/api/session-webhook-rpc', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
             type: 'client-request', rpcId: 'rpc-1',
-            method: 'session-inject-rpc', payload: { method, payload },
+            method: 'session-webhook-rpc', payload: { method, payload },
         }),
     }));
     const body = await response.json();
@@ -310,7 +318,7 @@ async function startHarness(directory, name, options = {}) {
     const storeFile = join(dir, 'hooks.json');
     const { ctx, state } = makeHarness(options);
     const defaults = {
-        basePath: '/api/session-inject',
+        basePath: '/api/session-webhook',
         maxBodyBytes: 4096,
         maxTextBytes: 1024,
         ratePerMinute: 3,
@@ -325,7 +333,7 @@ async function main() {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-session-webhook-'));
     const storeFile = join(directory, 'hooks.json');
     const config = {
-        basePath: '/api/session-inject',
+        basePath: '/api/session-webhook',
         maxBodyBytes: 4096,
         maxTextBytes: 1024,
         ratePerMinute: 3,
@@ -337,26 +345,29 @@ async function main() {
         const { ctx, state } = makeHarness({ live, stored: ['s2', 's3'], archived: ['s3'] });
         // Re-create the live agent against the harness state so deliveries record.
         state.agents.set('s1', makeAgent('s1', state));
+        // 主 harness 的数据目录（raw 载荷断言要用）。
+        state.dir = directory;
+        state.storeFile = storeFile;
 
         await test('apply registers the delivery route and the management channel', async () => {
             await apply(ctx, config);
             assert.equal(state.routes.length, 1);
             assert.deepEqual({ kind: state.routes[0].kind, path: state.routes[0].path },
-                { kind: 'prefix', path: '/api/session-inject' });
+                { kind: 'prefix', path: '/api/session-webhook' });
             const management = state.fetchRoutes[0];
             assert.ok(management, 'management fetch route registered');
-            assert.equal(management.path, '/api/session-inject-rpc');
+            assert.equal(management.path, '/api/session-webhook-rpc');
             assert.deepEqual(management.methods, ['POST']);
             assert.equal(management.requestBody, 'buffered');
         });
 
         await test('capability table is constant and lists no stored state', async () => {
-            const first = await http(state, { method: 'GET', path: '/api/session-inject' });
+            const first = await http(state, { method: 'GET', path: '/api/session-webhook' });
             assert.equal(first.status, 200);
-            assert.equal(first.json.service, 'session-inject');
+            assert.equal(first.json.service, 'session-webhook');
             assert.deepEqual(first.json.modes, ['steer', 'queue', 'passive']);
             assert.equal(first.json.addressing, 'url-token');
-            const second = await http(state, { method: 'GET', path: '/api/session-inject/' });
+            const second = await http(state, { method: 'GET', path: '/api/session-webhook/' });
             assert.equal(second.res.statusCode, 200);
             assert.equal(second.res.body, first.res.body);
         });
@@ -371,7 +382,7 @@ async function main() {
             assert.equal(result.ok, true, JSON.stringify(result));
             hookId = result.value.hook.id;
             hookUrl = result.value.url;
-            assert.match(hookUrl, /^http:\/\/127\.0\.0\.1:3080\/api\/session-inject\/hooks\/si_[A-Za-z0-9_-]{43}$/);
+            assert.match(hookUrl, /^http:\/\/127\.0\.0\.1:3080\/api\/session-webhook\/hooks\/si_[A-Za-z0-9_-]{43}$/);
             assert.equal(result.value.hook.name, 'github-notify');
             assert.deepEqual(result.value.hook.tags, ['github', 'notify']);
             assert.equal(result.value.hook.maskedUrl.includes('…'), true);
@@ -379,8 +390,8 @@ async function main() {
         });
 
         await test('capability stays identical after a hook exists (zero enumeration)', async () => {
-            const after = await http(state, { method: 'GET', path: '/api/session-inject' });
-            const probe = await http(state, { method: 'GET', path: '/api/session-inject/hooks' });
+            const after = await http(state, { method: 'GET', path: '/api/session-webhook' });
+            const probe = await http(state, { method: 'GET', path: '/api/session-webhook/hooks' });
             assert.equal(after.status, 200);
             assert.equal(after.res.body.includes('github-notify'), false);
             assert.equal(probe.status, 404);
@@ -389,7 +400,7 @@ async function main() {
         await test('unknown token answers 404 without leaking', async () => {
             const result = await http(state, {
                 method: 'POST',
-                path: '/api/session-inject/hooks/si_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                path: '/api/session-webhook/hooks/si_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
                 body: JSON.stringify({ text: 'hi' }),
             });
             assert.equal(result.status, 404);
@@ -416,7 +427,7 @@ async function main() {
             assert.equal(sent.role, 'user');
             assert.equal(sent.source.kind, 'webhook');
             assert.notEqual(sent.source.kind, 'user');
-            assert.equal(sent.source.provider, 'session-inject');
+            assert.equal(sent.source.provider, 'session-webhook');
             assert.equal(sent.source.form, 'notice');
             assert.equal(typeof sent.source.summary, 'string');
             assert.equal(sent.source.summary, 'github-notify: 有 3 条新通知待处理');
@@ -742,7 +753,7 @@ async function main() {
         });
 
         await test('the capability route rejects non-GET methods', async () => {
-            const result = await http(state, { method: 'POST', path: '/api/session-inject', body: '{}' });
+            const result = await http(state, { method: 'POST', path: '/api/session-webhook', body: '{}' });
             assert.equal(result.status, 405);
             assert.equal(result.res.headers.allow, 'GET');
             assert.equal(result.json.error.message, '方法不允许');
@@ -761,7 +772,7 @@ async function main() {
             assert.deepEqual(view.yaml.limits, { maxBodyBytes: 4096, maxTextBytes: 1024, ratePerMinute: 3 });
             assert.equal(view.directOrigin, 'http://127.0.0.1:3080');
             assert.equal('directError' in view, false);
-            assert.equal(view.basePath, '/api/session-inject');
+            assert.equal(view.basePath, '/api/session-webhook');
             assert.deepEqual(view.effective.publicBaseUrls, { direct: 'http://127.0.0.1:3080' });
             assert.equal(view.effective.defaultBase, 'direct');
             assert.deepEqual(view.effective.limits, { maxBodyBytes: 4096, maxTextBytes: 1024, ratePerMinute: 3 });
@@ -774,7 +785,7 @@ async function main() {
             assert.equal(created.ok, true, JSON.stringify(created));
             const hookId = created.value.hook.id;
             const token = await tokenOf(state, hookId);
-            const before = await http(state, { method: 'GET', path: '/api/session-inject' });
+            const before = await http(state, { method: 'GET', path: '/api/session-webhook' });
             assert.deepEqual(before.json.limits, { bodyBytes: 4096, textBytes: 1024, ratePerMinute: 3 });
 
             const saved = await rpc(state, 'config/set', {
@@ -807,18 +818,18 @@ async function main() {
             const urlsDir = join(dir, 'urls');
             assert.deepEqual(await listDir(urlsDir), [`${hookId}.direct.url`, `${hookId}.url`].sort());
             assert.equal((await readFile(join(urlsDir, `${hookId}.url`), 'utf8')).trim(),
-                `https://dsh.example/dsh/api/session-inject/hooks/${token}`);
+                `https://dsh.example/dsh/api/session-webhook/hooks/${token}`);
             assert.equal((await readFile(join(urlsDir, `${hookId}.direct.url`), 'utf8')).trim(),
-                `http://127.0.0.1:3080/api/session-inject/hooks/${token}`);
+                `http://127.0.0.1:3080/api/session-webhook/hooks/${token}`);
 
             // 新端点用新默认入口；reveal 也回新默认入口
             const after = await rpc(state, 'hooks/create', { sessionId: 'sc', name: 'after' });
             assert.equal(after.ok, true, JSON.stringify(after));
-            assert.match(after.value.url, /^https:\/\/dsh\.example\/dsh\/api\/session-inject\/hooks\/si_/);
+            assert.match(after.value.url, /^https:\/\/dsh\.example\/dsh\/api\/session-webhook\/hooks\/si_/);
             assert.equal(after.value.defaultBase, 'proxy');
             assert.deepEqual(Object.keys(after.value.urlFiles).sort(), ['direct', 'proxy']);
             const revealed = await rpc(state, 'hooks/reveal', { hookId });
-            assert.equal(revealed.value.url, `https://dsh.example/dsh/api/session-inject/hooks/${token}`);
+            assert.equal(revealed.value.url, `https://dsh.example/dsh/api/session-webhook/hooks/${token}`);
 
             // 限额立即生效（投递 handler 已重建）：text 上限降到 8 字节
             const path = new URL(created.value.url).pathname;
@@ -826,7 +837,7 @@ async function main() {
             assert.equal(tooLong.status, 413);
             const accepted = await http(state, { method: 'POST', path, body: JSON.stringify({ text: 'ok' }) });
             assert.equal(accepted.status, 202, JSON.stringify(accepted.json));
-            const capability = await http(state, { method: 'GET', path: '/api/session-inject' });
+            const capability = await http(state, { method: 'GET', path: '/api/session-webhook' });
             assert.deepEqual(capability.json.limits, { bodyBytes: 8192, textBytes: 8, ratePerMinute: 100 });
 
             // 再改一次限额（rate 1）：新 handler 自带新限流器
@@ -900,7 +911,7 @@ async function main() {
             state.originFails = false;
             const back = await rpc(state, 'hooks/reveal', { hookId });
             assert.equal(back.ok, true);
-            assert.match(back.value.url, /^http:\/\/127\.0\.0\.1:3080\/api\/session-inject\/hooks\/si_/);
+            assert.match(back.value.url, /^http:\/\/127\.0\.0\.1:3080\/api\/session-webhook\/hooks\/si_/);
         });
 
         await test('YAML 配置层非法 / origin 不可用时 apply 启动即失败（fail-loud）', async () => {
@@ -943,9 +954,9 @@ async function main() {
             const urlsDir = join(dir, 'urls');
             assert.deepEqual(await listDir(urlsDir), [`${hookId}.direct.url`, `${hookId}.url`].sort());
             assert.equal((await readFile(join(urlsDir, `${hookId}.url`), 'utf8')).trim(),
-                `https://dsh.example/dsh/api/session-inject/hooks/${token}`);
+                `https://dsh.example/dsh/api/session-webhook/hooks/${token}`);
             assert.equal((await readFile(join(urlsDir, `${hookId}.direct.url`), 'utf8')).trim(),
-                `http://127.0.0.1:3080/api/session-inject/hooks/${token}`);
+                `http://127.0.0.1:3080/api/session-webhook/hooks/${token}`);
             assert.equal(((await stat(urlsDir)).mode & 0o777).toString(8), '700');
             for (const name of await listDir(urlsDir)) {
                 assert.equal(((await stat(join(urlsDir, name))).mode & 0o777).toString(8), '600', `${name} 权限`);
@@ -958,7 +969,7 @@ async function main() {
             await apply(restarted.ctx, { ...config, storeFile: join(dir, 'hooks.json') });
             assert.deepEqual(await listDir(urlsDir), [`${hookId}.url`]);
             assert.equal((await readFile(join(urlsDir, `${hookId}.url`), 'utf8')).trim(),
-                `http://127.0.0.1:3080/api/session-inject/hooks/${token}`);
+                `http://127.0.0.1:3080/api/session-webhook/hooks/${token}`);
         });
 
         await test('UI 撤销端点会删除该端点的全部 urlFile', async () => {
@@ -1204,14 +1215,14 @@ async function main() {
             assert.equal(partial.value.effective.defaultBase, 'direct');   // 回落到 YAML 的 direct
             assert.deepEqual(partial.value.effective.limits, { maxBodyBytes: 4096, maxTextBytes: 1024, ratePerMinute: 3 });
             // limits 的 reset 也要重建 handler：capability 回到 YAML 值
-            const capability = await http(state, { method: 'GET', path: '/api/session-inject' });
+            const capability = await http(state, { method: 'GET', path: '/api/session-webhook' });
             assert.deepEqual(capability.json.limits, { bodyBytes: 4096, textBytes: 1024, ratePerMinute: 3 });
             // default 入口回到 direct：短名文件是 direct URL，proxy 变成带后缀文件
             assert.deepEqual(await listDir(join(dir, 'urls')), [`${hookId}.proxy.url`, `${hookId}.url`].sort());
             assert.equal((await readFile(join(dir, 'urls', `${hookId}.url`), 'utf8')).trim(),
-                `http://127.0.0.1:3080/api/session-inject/hooks/${token}`);
+                `http://127.0.0.1:3080/api/session-webhook/hooks/${token}`);
             assert.equal((await readFile(join(dir, 'urls', `${hookId}.proxy.url`), 'utf8')).trim(),
-                `https://proxy.example/api/session-inject/hooks/${token}`);
+                `https://proxy.example/api/session-webhook/hooks/${token}`);
 
             // 再重置 publicBaseUrls：覆盖层清空，YAML 入口重新生效，urlFile 按 YAML 入口重写
             const resetBases = await rpc(state, 'config/reset', { keys: ['publicBaseUrls'] });
@@ -1226,7 +1237,7 @@ async function main() {
             await assert.rejects(async () => stat(join(dir, 'settings.json')));
             assert.deepEqual(await listDir(join(dir, 'urls')), [`${hookId}.url`, `${hookId}.yamlbase.url`].sort());
             assert.equal((await readFile(join(dir, 'urls', `${hookId}.yamlbase.url`), 'utf8')).trim(),
-                `https://yaml.example/dsh/api/session-inject/hooks/${token}`);
+                `https://yaml.example/dsh/api/session-webhook/hooks/${token}`);
 
             // 幂等：没有 settings.json 时再次 reset 仍成功
             const again = await rpc(state, 'config/reset', { keys: ['publicBaseUrls'] });
@@ -1309,6 +1320,264 @@ async function main() {
             assert.equal(bareState.toolDefs.length, 0);
             assert.equal(bareState.fetchRoutes.length, 1);
             assert.equal(bareState.routes.length, 1);
+        });
+
+        await test('apply 注册插件 skill；没有 skills 服务的 profile 自动跳过', async () => {
+            assert.equal(state.skillsRegistered.length, 1);
+            const skill = state.skillsRegistered[0];
+            assert.equal(skill.name, 'dsh-session-webhook');
+            assert.ok(skill.description.length <= 500, `description 超过目录摘要上限：${skill.description.length}`);
+            assert.ok(skill.description.length > 80, 'description 应该是一段有用的触发描述');
+            assert.match(skill.content, /session_webhook_create/);
+            assert.match(skill.content, /raw/);
+            assert.match(skill.content, /jq/);
+            assert.match(skill.content, /token/);
+            assert.match(skill.content, /72h/);
+            const { ctx: noSkills, state: noSkillsState } = makeHarness({ skills: false });
+            await apply(noSkills, { ...config, storeFile: join(directory, 'no-skills', 'hooks.json') });
+            assert.equal(noSkillsState.skillsRegistered.length, 0);
+            assert.equal(noSkillsState.routes.length, 1);
+        });
+
+        // ── raw 投递（v0.3） ─────────────────────────────────────────────
+
+        await test('capability 表声明 formats；raw 端点自述带 format 与 per-hook 上限', async () => {
+            const capability = await http(state, { method: 'GET', path: '/api/session-webhook' });
+            assert.deepEqual(capability.json.formats, ['envelope', 'raw']);
+
+            const result = await rpc(state, 'hooks/create', {
+                sessionId: 's1', name: 'gh-raw', format: 'raw', maxBodyBytes: 2048,
+            });
+            assert.equal(result.value.hook.format, 'raw');
+            assert.equal(result.value.hook.maxBodyBytes, 2048);
+            const token = await tokenOf(state, result.value.hook.id);
+            const described = await http(state, {
+                method: 'GET', path: `/api/session-webhook/hooks/${token}`,
+            });
+            assert.equal(described.json.endpoint.format, 'raw');
+            assert.equal(described.json.endpoint.maxBodyBytes, 2048);
+            assert.equal(described.json.limits.bodyBytes, 2048);
+        });
+
+        await test('raw 投递：JSON body 原样落盘两文件，通知含路径与事件头、不含 token', async () => {
+            state.sent.length = 0;
+            const created = await rpc(state, 'hooks/create', { sessionId: 's1', name: 'gh-raw-json', format: 'raw' });
+            const token = await tokenOf(state, created.value.hook.id);
+            const body = JSON.stringify({ action: 'opened', number: 42, pull_request: { title: 'x'.repeat(400) } });
+            const result = await http(state, {
+                method: 'POST',
+                path: `/api/session-webhook/hooks/${token}`,
+                headers: { 'content-type': 'application/json', 'x-github-event': 'pull_request', 'x-hub-signature-256': 'sha256=secret' },
+                body,
+            });
+            assert.equal(result.status, 202, JSON.stringify(result.json));
+            assert.equal(result.json.format, 'raw');
+            assert.equal(result.json.mode, 'steer');
+
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.equal(state.sent.length, 1);
+            const message = state.sent[0].message;
+            const text = message.content[0].text;
+            // 通知结构：事件描述 + 载荷位置 + 提示，绝不含 token 与 body 内容。
+            assert.match(text, /\[webhook: gh-raw-json\] \(raw\)/);
+            assert.match(text, /x-github-event=pull_request/);
+            assert.match(text, /sha256=[0-9a-f]{12}/);
+            assert.match(text, /jq/);
+            assert.doesNotMatch(text, new RegExp(token));
+            assert.doesNotMatch(text, /pull_request.*\{/, '通知里不能出现请求体内容');
+            assert.equal(text.includes('x'.repeat(100)), false, '长 body 不能进通知');
+            // 其余请求头只给名字，不给值（签名头是秘密）。
+            assert.match(text, /x-hub-signature-256/);
+            assert.doesNotMatch(text, /sha256=secret/, '签名头的值不能进通知');
+            assert.equal(message.source.kind, 'webhook');
+            assert.match(message.source.deliveryId, /^dl_/);
+
+            // 磁盘：envelope 含全部请求头原值与完整 path；body 文件字节与请求一致。
+            const deliveryId = message.source.deliveryId;
+            const meta = JSON.parse(await readFile(join(state.dir, 'raw', created.value.hook.id, `${deliveryId}.json`), 'utf8'));
+            assert.equal(meta.method, 'POST');
+            assert.equal(meta.path, `/api/session-webhook/hooks/${token}`);
+            assert.equal(meta.headers['x-hub-signature-256'], 'sha256=secret');
+            assert.equal(meta.headers['x-github-event'], 'pull_request');
+            assert.equal(meta.bodyBytes, Buffer.byteLength(body));
+            const storedBody = await readFile(join(state.dir, 'raw', created.value.hook.id, `${deliveryId}.body`), 'utf8');
+            assert.equal(storedBody, body, 'body 文件必须是原样字节');
+            const { createHash } = await import('node:crypto');
+            assert.equal(meta.sha256, createHash('sha256').update(body).digest('hex'));
+            state.sent.length = 0;
+        });
+
+        await test('raw 投递：form 与二进制 body 也接受（不校验 content-type）', async () => {
+            const created = await rpc(state, 'hooks/create', { sessionId: 's1', name: 'form-hook', format: 'raw' });
+            const token = await tokenOf(state, created.value.hook.id);
+            const form = 'a=1&b=hello';
+            const formResult = await http(state, {
+                method: 'POST',
+                path: `/api/session-webhook/hooks/${token}`,
+                headers: { 'content-type': 'application/x-www-form-urlencoded' },
+                body: form,
+            });
+            assert.equal(formResult.status, 202, JSON.stringify(formResult.json));
+            // 二进制 body：非法 UTF-8 序列 → 通知标注「二进制载荷」。
+            const bin = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe]);
+            const binResult = await http(state, {
+                method: 'POST',
+                path: `/api/session-webhook/hooks/${token}`,
+                headers: { 'content-type': 'image/png' },
+                body: bin,
+            });
+            assert.equal(binResult.status, 202, JSON.stringify(binResult.json));
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            const binText = state.sent[state.sent.length - 1].message.content[0].text;
+            assert.match(binText, /二进制载荷/);
+            state.sent.length = 0;
+        });
+
+        await test('raw 投递：?mode= 覆盖与非法值、?idempotencyKey= 去重、?wait=1 语义', async () => {
+            const created = await rpc(state, 'hooks/create', { sessionId: 's1', name: 'query-hook', format: 'raw' });
+            const token = await tokenOf(state, created.value.hook.id);
+            const queued = await http(state, {
+                method: 'POST', path: `/api/session-webhook/hooks/${token}?mode=queue`, body: '{"k":1}',
+            });
+            assert.equal(queued.json.mode, 'queue');
+            const bad = await http(state, {
+                method: 'POST', path: `/api/session-webhook/hooks/${token}?mode=telepathy`, body: '{"k":1}',
+            });
+            assert.equal(bad.status, 400);
+            assert.equal(bad.json.error.code, 'bad-request');
+            const first = await http(state, {
+                method: 'POST', path: `/api/session-webhook/hooks/${token}?idempotencyKey=k1`, body: '{"k":1}',
+            });
+            const second = await http(state, {
+                method: 'POST', path: `/api/session-webhook/hooks/${token}?idempotencyKey=k1`, body: '{"k":1}',
+            });
+            assert.equal(second.json.deliveryId, first.json.deliveryId);
+            assert.equal(second.json.duplicate, true);
+            // wait 语义在另一个端点上验证（限流按端点计，别把额度耗尽）。
+            const waitHook = await rpc(state, 'hooks/create', { sessionId: 's1', name: 'wait-hook', format: 'raw' });
+            const waitToken = await tokenOf(state, waitHook.value.hook.id);
+            const waited = await http(state, {
+                method: 'POST', path: `/api/session-webhook/hooks/${waitToken}?wait=1`, body: '{"k":2}',
+            });
+            assert.equal(waited.status, 200);
+            assert.equal(waited.json.delivered, true);
+            assert.equal(waited.json.format, 'raw');
+            state.sent.length = 0;
+        });
+
+        await test('raw 投递：per-hook 上限 413 生效，超全局顶在 create 就被拒', async () => {
+            const created = await rpc(state, 'hooks/create', {
+                sessionId: 's1', name: 'small-hook', format: 'raw', maxBodyBytes: 1024,
+            });
+            const token = await tokenOf(state, created.value.hook.id);
+            const tooBig = await http(state, {
+                method: 'POST', path: `/api/session-webhook/hooks/${token}`,
+                headers: { 'content-length': String(2048) },
+                body: 'x'.repeat(2048),
+            });
+            assert.equal(tooBig.status, 413, JSON.stringify(tooBig.json));
+            assert.equal(tooBig.json.error.code, 'payload-too-large');
+            // 全局 maxBodyBytes=4096，per-hook 不能超过它。
+            const rejected = await rpc(state, 'hooks/create', {
+                sessionId: 's1', name: 'greedy-hook', format: 'raw', maxBodyBytes: 999999,
+            });
+            assert.equal(rejected.ok, false);
+            assert.equal(rejected.error.code, 'bad-request');
+            state.sent.length = 0;
+        });
+
+        await test('raw 载荷：TTL 与数量上限清扫、revoke 删除整个端点目录', async () => {
+            const created = await rpc(state, 'hooks/create', {
+                sessionId: 's1', name: 'sweep-hook', format: 'raw',
+            });
+            const hookId = created.value.hook.id;
+            const token = await tokenOf(state, hookId);
+            // 触发两次投递，目录里应有两对文件。
+            for (let index = 0; index < 2; index += 1) {
+                await http(state, {
+                    method: 'POST', path: `/api/session-webhook/hooks/${token}`, body: `{"i":${String(index)}}`,
+                });
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            const rawDir = join(state.dir, 'raw', hookId);
+            const files = await listDir(rawDir);
+            assert.equal(files.length, 4, `应有 2 对文件：${files.join(',')}`);
+            // 构造过期：把其中一对的 mtime 改到 TTL 之前（默认 72h）。
+            const delivery = state.sent[0].message.source.deliveryId;
+            const past = new Date(Date.now() - 73 * 60 * 60 * 1000);
+            await utimes(join(rawDir, `${delivery}.json`), past, past);
+            await utimes(join(rawDir, `${delivery}.body`), past, past);
+            state.sent.length = 0;
+            // 再来一次投递触发惰性清扫：过期的那对被删。
+            await http(state, {
+                method: 'POST', path: `/api/session-webhook/hooks/${token}`, body: '{"i":99}',
+            });
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            const after = await listDir(rawDir);
+            assert.equal(after.length, 4, `惰性清扫后应剩 2 对：${after.join(',')}`);
+            assert.equal(after.includes(`${delivery}.json`), false, '过期文件被清掉');
+            state.sent.length = 0;
+            // revoke：该端点的载荷目录消失（其它端点的目录不动）。
+            await rpc(state, 'hooks/revoke', { hookId });
+            assert.equal((await listDir(join(state.dir, 'raw'))).includes(hookId), false,
+                'revoke 后端点目录消失');
+        });
+
+        await test('store 存量记录归一：缺 format 当 envelope，缺 maxBodyBytes 当跟随全局', async () => {
+            const legacy = {
+                version: 1,
+                hooks: [{
+                    id: 'wh_legacy', sessionId: 's1', name: 'legacy', tags: [],
+                    token: 'si_legacy00000000000000000000000000000000000',
+                    defaultMode: 'steer', enabled: true, createdBy: 'ui',
+                    createdAt: '2026-10-27T00:00:00.000Z', lastUsedAt: null,
+                    lastStatus: null, lastError: null, deliveryCount: 0,
+                }],
+                deliveries: [],
+            };
+            const dir = await mkdtemp(join(tmpdir(), 'dsh-session-webhook-legacy-'));
+            try {
+                const storeFile = join(dir, 'hooks.json');
+                await writeFile(storeFile, JSON.stringify(legacy), 'utf8');
+                const { ctx: legacyCtx, state: legacyState } = makeHarness({ live: { s1: makeAgent('s1', { sent: [] }) } });
+                legacyState.agents.set('s1', makeAgent('s1', legacyState));
+                await apply(legacyCtx, { ...config, storeFile });
+                legacyState.dir = dir;
+                const listed = await rpc(legacyState, 'hooks/list', { sessionId: 's1' });
+                assert.equal(listed.value.hooks[0].format, 'envelope');
+                assert.equal(listed.value.hooks[0].maxBodyBytes, undefined);
+                // 旧端点投递走 envelope 分支（照常工作）。
+                const token = 'si_legacy00000000000000000000000000000000000';
+                const delivered = await http(legacyState, {
+                    method: 'POST', path: `/api/session-webhook/hooks/${token}`,
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ text: 'legacy works' }),
+                });
+                assert.equal(delivered.status, 202, JSON.stringify(delivered.json));
+            } finally {
+                await rm(dir, { recursive: true, force: true });
+            }
+        });
+
+        await test('工具创建 raw 端点：format/maxBodyBytes 参数与输出 schema 生效', async () => {
+            const value = await callTool(state, 'session_webhook_create',
+                { name: 'agent-raw', format: 'raw', maxBodyBytes: 2048, mode: 'queue' }, 's1');
+            assert.equal(value.created, true);
+            assert.equal(value.endpoint.format, 'raw');
+            assert.equal(value.endpoint.maxBodyBytes, 2048);
+            assert.equal(value.endpoint.mode, 'queue');
+            assertToolOutput(toolDef(state, 'session_webhook_create'), { name: 'agent-raw' }, value);
+            // 非法 format / 越界 maxBodyBytes 都被拒（schema 枚举先拦 format，
+            // maxBodyBytes 的取值域由 execute 的归一函数拦）。
+            await assert.rejects(
+                callTool(state, 'session_webhook_create', { name: 'bad-format', format: 'xml' }, 's1'));
+            await assert.rejects(
+                callTool(state, 'session_webhook_create', { name: 'bad-limit', format: 'raw', maxBodyBytes: 512 }, 's1'),
+                (error) => error.message.startsWith('[bad-request]'));
+            // 撤销 agent 建的 raw 端点会把载荷目录一并删掉。
+            const hookDir = join(state.dir, 'raw', value.endpoint.id);
+            await callTool(state, 'session_webhook_revoke', { id: value.endpoint.id }, 's1');
+            assert.deepEqual(await listDir(hookDir), [], 'revoke 工具也删载荷目录');
         });
 
     } finally {

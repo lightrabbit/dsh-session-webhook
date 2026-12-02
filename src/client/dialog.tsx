@@ -3,7 +3,7 @@
  *
  * 两块席位共用模块级的一份弹层状态（谁开了哪个会话的弹层），所以状态放在
  * 这里而不是某个组件内部。所有用户可见文案都走 locale 命名空间
- * `session-inject`，所有控件都用宿主主题 token 绘制（不引 ui-primitives）。
+ * `session-webhook`，所有控件都用宿主主题 token 绘制（不引 ui-primitives）。
  */
 import * as React from 'react';
 import type { RpcClient, Translate } from './rpc.js';
@@ -15,6 +15,12 @@ export const MODES = ['steer', 'queue', 'passive'] as const;
 
 /** 一种投递方式。 */
 export type Mode = (typeof MODES)[number];
+
+/** 两种端点格式，顺序即选择器里的顺序。 */
+export const FORMATS = ['envelope', 'raw'] as const;
+
+/** 一种端点格式。 */
+export type Format = (typeof FORMATS)[number];
 
 /** 端点是谁建的：界面（不受 agent 撤销限制）或 agent 工具。 */
 export type CreatedBy = 'ui' | 'agent';
@@ -30,6 +36,9 @@ export interface HookView {
     name: string;
     tags: string[];
     defaultMode: Mode;
+    format: Format;
+    /** 该端点的请求体上限（字节）；null 表示跟随全局。 */
+    maxBodyBytes: number | null;
     enabled: boolean;
     maskedUrl: string;
     lastUsedAt: string | null;
@@ -138,6 +147,11 @@ function readMode(value: unknown): Mode {
     return value === 'queue' || value === 'passive' ? value : 'steer';
 }
 
+/** 把线上任意值收窄成端点格式。 */
+function readFormat(value: unknown): Format {
+    return value === 'raw' ? 'raw' : 'envelope';
+}
+
 /** 把线上任意值收窄成一条端点视图；缺关键字段就丢弃。 */
 function readHook(value: unknown): HookView | null {
     const record = asRecord(value);
@@ -151,6 +165,8 @@ function readHook(value: unknown): HookView | null {
         name: record.name,
         tags,
         defaultMode: readMode(record.defaultMode),
+        format: readFormat(record.format),
+        maxBodyBytes: typeof record.maxBodyBytes === 'number' ? record.maxBodyBytes : null,
         enabled: record.enabled !== false,
         maskedUrl: typeof record.maskedUrl === 'string' ? record.maskedUrl : '',
         lastUsedAt: typeof record.lastUsedAt === 'string' ? record.lastUsedAt : null,
@@ -298,6 +314,8 @@ export function WebhookPanel(props: WebhookPanelProps): React.ReactElement {
     const [name, setName] = React.useState<string>('');
     const [tags, setTags] = React.useState<string>('');
     const [mode, setMode] = React.useState<Mode>('steer');
+    const [format, setFormat] = React.useState<Format>('envelope');
+    const [bodyLimit, setBodyLimit] = React.useState<string>('');
     const [renaming, setRenaming] = React.useState<string | null>(null);
     const [renameValue, setRenameValue] = React.useState<string>('');
     const [confirming, setConfirming] = React.useState<string | null>(null);
@@ -337,10 +355,20 @@ export function WebhookPanel(props: WebhookPanelProps): React.ReactElement {
 
     const create = (): void => {
         void guard(async () => {
-            const value = await rpc('hooks/create', { sessionId, name: name.trim(), tags, defaultMode: mode });
+            // 请求体上限：留空 = 跟随全局；填了必须是合法整数（非法值让 Host 报错并显示）。
+            const limit = bodyLimit.trim() === '' ? undefined : Number(bodyLimit.trim());
+            const value = await rpc('hooks/create', {
+                sessionId,
+                name: name.trim(),
+                tags,
+                defaultMode: mode,
+                format,
+                ...(limit === undefined ? {} : { maxBodyBytes: limit }),
+            });
             setCreated(readCreated(value));
             setName('');
             setTags('');
+            setBodyLimit('');
             await refresh();
         });
     };
@@ -441,6 +469,30 @@ export function WebhookPanel(props: WebhookPanelProps): React.ReactElement {
                             </span>
                         ))}
                     </span>
+                    <span className="si-modes" role="group" aria-label={t('dialog.formatLabel')}>
+                        {FORMATS.map((entry) => (
+                            <span className="si-mode-wrap" key={entry}>
+                                <button
+                                    type="button"
+                                    className={`si-mode${format === entry ? ' si-mode-active' : ''}`}
+                                    aria-pressed={format === entry}
+                                    onClick={() => setFormat(entry)}
+                                >
+                                    {t(`format.${entry}.label`)}
+                                </button>
+                                <span className="si-tip" role="tooltip">{t(`format.${entry}.hint`)}</span>
+                            </span>
+                        ))}
+                    </span>
+                    <input
+                        className="si-input si-tags"
+                        value={bodyLimit}
+                        inputMode="numeric"
+                        placeholder={t('dialog.bodyLimitPlaceholder')}
+                        aria-label={t('dialog.bodyLimitLabel')}
+                        title={t('dialog.bodyLimitLabel')}
+                        onChange={(event: React.ChangeEvent<HTMLInputElement>) => setBodyLimit(event.target.value)}
+                    />
                     <button
                         type="button"
                         className="si-btn si-btn-primary"
@@ -573,7 +625,7 @@ export interface RowProps {
  * 弹层新增文案（createdBy / 多入口路径文件）。
  *
  * 弹层其余文案仍在主入口的 locale 注册里；`main.ts` 把这份并进同一个
- * `session-inject` 命名空间，避免同一批键散落两处。
+ * `session-webhook` 命名空间，避免同一批键散落两处。
  */
 export const DIALOG_LOCALE: { en: Record<string, string>; zh: Record<string, string> } = {
     en: {
@@ -633,6 +685,14 @@ export function Row(props: RowProps): React.ReactElement {
                         <span className="si-badge">{t(`mode.${hook.defaultMode}.label`)}</span>
                         <span className="si-tip" role="tooltip">{t(`mode.${hook.defaultMode}.hint`)}</span>
                     </span>
+                    {/* 格式徽标：raw 端点的行为差异大（落盘+事件通知），必须一眼可辨。 */}
+                    <span className="si-mode-wrap">
+                        <span className="si-badge">{t(`format.${hook.format}.label`)}</span>
+                        <span className="si-tip" role="tooltip">{t(`format.${hook.format}.hint`)}</span>
+                    </span>
+                    {hook.maxBodyBytes !== null ? (
+                        <span className="si-badge">{t('dialog.bodyLimitLabel')} {String(hook.maxBodyBytes)}B</span>
+                    ) : null}
                     {hook.enabled ? null : <span className="si-badge">{t('dialog.disabled')}</span>}
                     {hook.tags.map((tag) => (
                         <span className="si-tag" key={`tag-${tag}`}>{tag}</span>

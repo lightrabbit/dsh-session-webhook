@@ -16,8 +16,9 @@ import type { Context } from '@deepseek-ai/cordis';
 
 import { asFailure, fail } from './errors.js';
 import { isArchived } from './deliver.js';
-import { hookView, normalizeMode, normalizeName, normalizeTags } from './store.js';
+import { hookView, normalizeFormat, normalizeHookBodyLimit, normalizeMode, normalizeName, normalizeTags } from './store.js';
 import type { HookPatch, HookStore } from './store.js';
+import type { RawPayloadStore } from './payload.js';
 import {
     normalizeDefaultBase,
     normalizeLimits,
@@ -32,7 +33,7 @@ import type {
     SessionPersistenceService,
 } from './types.js';
 
-const ROUTE_PATH = '/api/session-inject-rpc';
+const ROUTE_PATH = '/api/session-webhook-rpc';
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** `config/reset` 允许回退到 YAML 的三个覆盖键。 */
@@ -100,6 +101,8 @@ export interface ControlOptions {
     getConfig: () => RuntimeConfig;
     /** 现取 urlFile 管理器（defaultBase 变了会换实例）。 */
     getUrlFiles: () => UrlFiles;
+    /** raw 载荷管理器；revoke 时清理该端点的载荷目录。 */
+    payloads?: RawPayloadStore | null;
     /** 设置页写入的持久化层。 */
     settings: SettingsStore;
     /** `config/set` 成功后的重新生效回调（重建投递 handler + 重写 urlFile）。 */
@@ -114,7 +117,7 @@ export interface ControlOptions {
  */
 export function registerControl(
     {
-        ctx, agents, connection, store, getConfig, getUrlFiles, settings, onConfigChanged, logger,
+        ctx, agents, connection, store, getConfig, getUrlFiles, payloads, settings, onConfigChanged, logger,
     }: ControlOptions,
 ): () => void | Promise<void> {
     /**
@@ -242,6 +245,9 @@ export function registerControl(
                     name: normalizeName(body.name),
                     tags: normalizeTags(body.tags),
                     defaultMode: normalizeMode(body.defaultMode),
+                    format: normalizeFormat(body.format),
+                    maxBodyBytes: body.maxBodyBytes === undefined ? undefined
+                        : normalizeHookBodyLimit(body.maxBodyBytes, config.limits.maxBodyBytes),
                     // 界面创建 → 'ui'；工具创建走 tools.ts 显式传 'agent'。
                     createdBy: 'ui',
                 });
@@ -257,13 +263,16 @@ export function registerControl(
             }
             case 'hooks/update': {
                 if (typeof body.hookId !== 'string') throw fail(400, 'bad-request', 'hookId 是必填项');
+                const globalBodyMax = getConfig().limits.maxBodyBytes;
                 const patch: HookPatch = {
                     ...(body.name === undefined ? {} : { name: body.name }),
                     ...(body.tags === undefined ? {} : { tags: body.tags }),
                     ...(body.defaultMode === undefined ? {} : { defaultMode: body.defaultMode }),
+                    ...(body.format === undefined ? {} : { format: body.format }),
+                    ...(body.maxBodyBytes === undefined ? {} : { maxBodyBytes: body.maxBodyBytes }),
                     ...(body.enabled === undefined ? {} : { enabled: body.enabled }),
                 };
-                const hook = await store.update(body.hookId, patch);
+                const hook = await store.update(body.hookId, patch, globalBodyMax);
                 return { hook: hookView(hook) };
             }
             case 'hooks/reveal': {
@@ -279,6 +288,10 @@ export function registerControl(
                 const hook = await store.revoke(body.hookId);
                 // UI 撤销不受 createdBy 限制；工具撤销的权限判定在 tools.ts。
                 await getUrlFiles().remove(hook.id);
+                // raw 端点还要删掉它的载荷目录（清理失败只告警，撤销本身已成功）。
+                if (payloads !== undefined && payloads !== null) {
+                    await payloads.remove(hook.id);
+                }
                 return { revoked: true };
             }
             case 'config/get': {
@@ -306,7 +319,7 @@ export function registerControl(
         } catch (error) {
             const failure = asFailure(error);
             if (failure.code === 'delivery-failed') {
-                logger?.warn?.(`[session-inject] 管理调用 ${endpoint} 失败：${failure.message}`);
+                logger?.warn?.(`[session-webhook] 管理调用 ${endpoint} 失败：${failure.message}`);
             }
             return { ok: false, error: failure };
         }
@@ -381,7 +394,7 @@ export function createManagementFetch(
         try {
             return Response.json(envelope(rpcId, await handler(call.method, call.payload)));
         } catch (error) {
-            logger?.warn?.(`[session-inject] 管理包络失败：${error instanceof Error ? error.message : String(error)}`);
+            logger?.warn?.(`[session-webhook] 管理包络失败：${error instanceof Error ? error.message : String(error)}`);
             return Response.json(envelope(rpcId, {
                 ok: false,
                 error: { code: 'delivery-failed', message: error instanceof Error ? error.message : String(error), details: {} },

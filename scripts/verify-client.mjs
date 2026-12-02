@@ -176,7 +176,7 @@ await test('apply registers the menu row and the overlay dialog', async () => {
         locale: {
             bind: () => (key, params) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`),
             register: (namespace, dicts) => {
-                assert.equal(namespace, 'session-inject');
+                assert.equal(namespace, 'session-webhook');
                 assert.ok(dicts.en && dicts.zh);
                 // 键集必须完全一致：任一语言缺键都会在界面上露成 key 名。
                 assert.deepEqual(Object.keys(dicts.en).sort(), Object.keys(dicts.zh).sort());
@@ -212,17 +212,17 @@ await test('apply registers the menu row and the overlay dialog', async () => {
     assert.equal(registrations.length, 3);
     const [menu, overlay, settings] = registrations;
     assert.equal(menu.spec.name, 'sidebar.workspaces.session.menu.item');
-    assert.equal(menu.spec.id, 'session-inject.webhook');
+    assert.equal(menu.spec.id, 'session-webhook.webhook');
     assert.equal(menu.spec.order, 460);
-    assert.equal(menu.spec.locale, 'session-inject');
+    assert.equal(menu.spec.locale, 'session-webhook');
     assert.equal(overlay.spec.name, 'shell.overlay');
-    assert.equal(overlay.spec.id, 'session-inject.dialog');
+    assert.equal(overlay.spec.id, 'session-webhook.dialog');
 
     // 整页设置：id 稳定、导航文案走 locale 命名空间、RPC 由注册时注入。
     assert.equal(settings.spec.name, 'settings.section');
-    assert.equal(settings.spec.id, 'session-inject.settings');
+    assert.equal(settings.spec.id, 'session-webhook.settings');
     assert.equal(settings.spec.order, 30);
-    assert.equal(settings.spec.locale, 'session-inject');
+    assert.equal(settings.spec.locale, 'session-webhook');
     assert.equal(settings.spec.label(), 'settings.nav');
     assert.equal(typeof settings.spec.inject().rpc, 'function');
     assert.equal(settings.component, plugin.__test__.SettingsSection);
@@ -235,7 +235,7 @@ await test('apply registers the menu row and the overlay dialog', async () => {
     assert.equal(value.hooks.length, 0);
     assert.equal(rpcCalls.length, 1);
     assert.equal(rpcCalls[0].channel, '/api');
-    assert.equal(rpcCalls[0].endpoint, 'session-inject-rpc');
+    assert.equal(rpcCalls[0].endpoint, 'session-webhook-rpc');
     assert.equal(rpcCalls[0].payload.method, 'hooks/list');
     assert.equal(rpcCalls[0].payload.payload.sessionId, 'session-1');
 
@@ -301,6 +301,7 @@ await test('one endpoint row renders its name, tags, mode, and masked URL', asyn
         t: (key) => key,
         hook: {
             id: 'wh_1', name: 'github-notify', tags: ['github', 'notify'], defaultMode: 'steer',
+            format: 'envelope', maxBodyBytes: null,
             enabled: true, maskedUrl: 'si_abcd…wxyz', createdAt: '2026-10-27T03:00:00.000Z',
             lastUsedAt: null, lastStatus: null, deliveryCount: 0,
         },
@@ -339,17 +340,18 @@ await test('a revealed row shows the full URL and the copy action', async () => 
         t: (key) => key,
         hook: {
             id: 'wh_1', name: 'ci', tags: [], defaultMode: 'queue',
+            format: 'envelope', maxBodyBytes: null,
             enabled: false, maskedUrl: 'si_1111…2222', lastUsedAt: '2026-10-27T03:00:00.000Z',
             lastStatus: 'delivered', deliveryCount: 3,
         },
-        busy: false, copied: 'wh_1', revealed: { wh_1: 'http://host/api/session-inject/hooks/si_secret' },
+        busy: false, copied: 'wh_1', revealed: { wh_1: 'http://host/api/session-webhook/hooks/si_secret' },
         confirming: null, renaming: null, renameValue: '', setRenameValue: () => {},
         onReveal: () => {}, onCopy: () => {}, onToggle: () => {}, onAskRevoke: () => {},
         onCancelRevoke: () => {}, onRevoke: () => {}, onStartRename: () => {},
         onCancelRename: () => {}, onRename: () => {},
     });
     const text = textOf(element);
-    assert.match(text, /http:\/\/host\/api\/session-inject\/hooks\/si_secret/);
+    assert.match(text, /http:\/\/host\/api\/session-webhook\/hooks\/si_secret/);
     assert.match(text, /dialog\.copied/);
     assert.match(text, /dialog\.disabled/);
     assert.match(text, /dialog\.statusDelivered/);
@@ -405,7 +407,7 @@ await test('save is disabled until the draft differs from the effective config',
             limits: { maxBodyBytes: 1048576, maxTextBytes: 65536, ratePerMinute: 60 },
         },
         directOrigin: 'http://127.0.0.1:3080',
-        basePath: '/api/session-inject',
+        basePath: '/api/session-webhook',
     };
     const pristine = plugin.__test__.draftFromConfig(snapshot);
     // 原样草稿 = 不脏
@@ -481,7 +483,7 @@ await test('adding a row focuses the new row instead of leaving focus on the but
             limits: { maxBodyBytes: 1048576, maxTextBytes: 65536, ratePerMinute: 60 },
         },
         directOrigin: 'http://127.0.0.1:3080',
-        basePath: '/api/session-inject',
+        basePath: '/api/session-webhook',
     };
     const before = plugin.__test__.draftFromConfig(snapshot);
     const after = plugin.__test__.addBaseRow(before);
@@ -503,7 +505,7 @@ await test('the add-entry button carries a plus icon', async () => {
             limits: { maxBodyBytes: 1048576, maxTextBytes: 65536, ratePerMinute: 60 },
         },
         directOrigin: 'http://127.0.0.1:3080',
-        basePath: '/api/session-inject',
+        basePath: '/api/session-webhook',
     };
     const element = plugin.__test__.SettingsPanel({
         t: (key, params) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`),
@@ -645,7 +647,8 @@ function rowProps(overrides) {
     return {
         t: (key) => key,
         hook: {
-            id: 'wh_1', name: 'github-notify', tags: ['github'], defaultMode: 'steer', enabled: true,
+            id: 'wh_1', name: 'github-notify', tags: ['github'], defaultMode: 'steer',
+            format: 'envelope', maxBodyBytes: null, enabled: true,
             maskedUrl: 'si_abcd…wxyz', lastUsedAt: null, lastStatus: null, deliveryCount: 0,
             createdBy: 'ui', archived: false, ...overrides,
         },
@@ -680,9 +683,9 @@ await test('a created endpoint lists url files by base only when more than one b
         onDismiss: () => {},
         created: {
             hookId: 'wh_1',
-            url: 'https://hooks.example.com/api/session-inject/hooks/si_tok',
+            url: 'https://hooks.example.com/api/session-webhook/hooks/si_tok',
             defaultBase: 'direct',
-            urlFiles: [{ name: 'direct', path: '~/.dsh/session-inject/urls/wh_1.url' }],
+            urlFiles: [{ name: 'direct', path: '~/.dsh/session-webhook/urls/wh_1.url' }],
         },
     });
     assert.match(textOf(single), /dialog\.createdBase/);
@@ -696,11 +699,11 @@ await test('a created endpoint lists url files by base only when more than one b
         onDismiss: () => {},
         created: {
             hookId: 'wh_1',
-            url: 'https://hooks.example.com/api/session-inject/hooks/si_tok',
+            url: 'https://hooks.example.com/api/session-webhook/hooks/si_tok',
             defaultBase: 'proxy',
             urlFiles: [
-                { name: 'direct', path: '~/.dsh/session-inject/urls/wh_1.url' },
-                { name: 'proxy', path: '~/.dsh/session-inject/urls/wh_1.proxy.url' },
+                { name: 'direct', path: '~/.dsh/session-webhook/urls/wh_1.url' },
+                { name: 'proxy', path: '~/.dsh/session-webhook/urls/wh_1.proxy.url' },
             ],
         },
     });
@@ -739,7 +742,7 @@ function snapshotFixture(overrides) {
         },
         directOrigin: 'http://127.0.0.1:3080',
         directError: null,
-        basePath: '/api/session-inject',
+        basePath: '/api/session-webhook',
         ...overrides,
     };
 }
@@ -751,7 +754,7 @@ await test('readConfig accepts the three-layer view and the legacy flat shape', 
     assert.equal(layered.settings.publicBaseUrls.proxy, 'https://hook.example.com');
     assert.equal(layered.directOrigin, 'http://127.0.0.1:3080');
     assert.equal(layered.directError, null);
-    assert.equal(layered.basePath, '/api/session-inject');
+    assert.equal(layered.basePath, '/api/session-webhook');
 
     // origin 取不到时不再抛错，而是 null + directError
     const noOrigin = plugin.__test__.readConfig(snapshotFixture({ directOrigin: null, directError: '未绑定监听端口' }));
@@ -763,7 +766,7 @@ await test('readConfig accepts the three-layer view and the legacy flat shape', 
         publicBaseUrls: { direct: 'http://h:1' },
         defaultBase: 'direct',
         directOrigin: 'http://h:1',
-        basePath: '/api/session-inject',
+        basePath: '/api/session-webhook',
         limits: { maxBodyBytes: 1024, maxTextBytes: 1, ratePerMinute: 1 },
     });
     assert.deepEqual({ ...flat.yaml }, {});
@@ -985,7 +988,7 @@ await test('limit rows follow the host row layout, not a stacked field', async (
                 limits: { maxBodyBytes: 1048576, maxTextBytes: 65536, ratePerMinute: 60 },
             },
             directOrigin: 'http://127.0.0.1:3080',
-            basePath: '/api/session-inject',
+            basePath: '/api/session-webhook',
         },
         draft: {
             rows: [],

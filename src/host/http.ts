@@ -14,8 +14,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Context } from '@deepseek-ai/cordis';
 
 import { asFailure, fail, statusOf } from './errors.js';
-import { buildMessage, deliver, isArchived, preflight, resolveTarget } from './deliver.js';
-import type { DeliveryMode, HookStore } from './store.js';
+import { buildMessage, buildRawMessage, deliver, isArchived, preflight, resolveTarget, RAW_EVENT_HEADERS } from './deliver.js';
+import { RawPayloadStore, type RawRetention } from './payload.js';
+import type { DeliveryMode, HookRecord, HookStore } from './store.js';
 import type { AgentsService, InjectConfig, Logger } from './types.js';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
@@ -61,10 +62,11 @@ function sendFailure(res: ServerResponse, error: unknown): void {
 function capabilityBody(config: InjectConfig): Record<string, unknown> {
     return {
         ok: true,
-        service: 'session-inject',
+        service: 'session-webhook',
         version: 1,
         addressing: 'url-token',
         modes: ['steer', 'queue', 'passive'],
+        formats: ['envelope', 'raw'],
         limits: {
             bodyBytes: config.maxBodyBytes,
             textBytes: config.maxTextBytes,
@@ -178,12 +180,58 @@ function readDeliveryBody(body: unknown, config: InjectConfig): DeliveryBody {
     return { text, source, mode, idempotencyKey: body.idempotencyKey };
 }
 
+/**
+ * 读一个有上限的原样请求体（raw 模式）：流式收 Buffer、不解析、不校验 content-type。
+ * @param req 请求对象（可异步迭代）。
+ * @param limit 字节上限（per-hook ?? 全局）。
+ * @returns 原样字节。
+ */
+async function readRawBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > limit) {
+        throw fail(413, 'payload-too-large', `请求体最多 ${limit} 字节`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+        total += buffer.length;
+        if (total > limit) throw fail(413, 'payload-too-large', `请求体最多 ${limit} 字节`);
+        chunks.push(buffer);
+    }
+    return Buffer.concat(chunks, total);
+}
+
+/**
+ * 从查询参数读投递方式与幂等键（raw 模式的请求级参数载体）。
+ *
+ * GitHub/Slack 这类系统没法往 payload 里加字段，请求级参数只能挂在 URL 上；
+ * 与 `?wait=1` 同机制。mode 非法值显式 400（打错字的调用方需要知道）。
+ * @param url 已解析的请求 URL。
+ */
+function readQueryOverrides(url: URL): { mode: DeliveryMode | undefined; idempotencyKey: unknown } {
+    const rawMode = url.searchParams.get('mode');
+    let mode: DeliveryMode | undefined;
+    if (rawMode !== null && rawMode !== '') {
+        if (rawMode !== 'steer' && rawMode !== 'queue' && rawMode !== 'passive') {
+            throw fail(400, 'bad-request', '查询参数 mode 必须是 steer、queue、passive 之一');
+        }
+        mode = rawMode;
+    }
+    const key = url.searchParams.get('idempotencyKey');
+    return { mode, idempotencyKey: key === null || key === '' ? undefined : key };
+}
+
 /** 注册 handler 需要的依赖。 */
 export interface WebhookHandlerOptions {
     ctx: Context;
     agents: AgentsService;
     config: InjectConfig;
     store: HookStore;
+    /** raw 端点的载荷落盘器；缺省表示本 profile 不启用 raw 写盘（测试桩可省）。 */
+    payloads?: RawPayloadStore;
+    /** raw 载荷留存策略（TTL 与每端点上限）。 */
+    rawRetention?: RawRetention;
     logger?: Logger | null;
 }
 
@@ -193,7 +241,7 @@ export interface WebhookHandlerOptions {
  * @returns 处理一次 HTTP 请求的异步函数。
  */
 export function createWebhookHandler(
-    { ctx, agents, config, store, logger }: WebhookHandlerOptions,
+    { ctx, agents, config, store, payloads, rawRetention, logger }: WebhookHandlerOptions,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
     const limiter = new RateLimiter(config.ratePerMinute);
     const basePath = config.basePath.replace(/\/+$/, '');
@@ -221,6 +269,9 @@ export function createWebhookHandler(
             const hook = store.findByToken(rawToken);
             if (hook === undefined) throw fail(404, 'unknown-endpoint', '没有端点匹配该 URL');
 
+            /** 该端点生效的请求体上限（per-hook 覆盖 ?? 全局）。 */
+            const bodyLimit = hook.maxBodyBytes ?? config.maxBodyBytes;
+
             if (req.method === 'GET') {
                 sendJson(res, 200, {
                     ok: true,
@@ -228,12 +279,14 @@ export function createWebhookHandler(
                         name: hook.name,
                         tags: hook.tags,
                         defaultMode: hook.defaultMode,
+                        format: hook.format ?? 'envelope',
+                        ...(hook.maxBodyBytes === undefined ? {} : { maxBodyBytes: hook.maxBodyBytes }),
                         enabled: hook.enabled,
                         createdAt: hook.createdAt,
                     },
                     session: { archived: isArchived(ctx, hook.sessionId) },
                     limits: {
-                        bodyBytes: config.maxBodyBytes,
+                        bodyBytes: bodyLimit,
                         textBytes: config.maxTextBytes,
                         ratePerMinute: config.ratePerMinute,
                     },
@@ -249,11 +302,18 @@ export function createWebhookHandler(
             }
 
             if (hook.enabled !== true) throw fail(403, 'endpoint-disabled', '该端点已停用');
+
+            // raw 分支：原样字节落盘 + 通知消息只给位置；envelope 分支维持结构化契约。
+            if ((hook.format ?? 'envelope') === 'raw') {
+                await handleRawDelivery({ req, res, url, ctx, agents, hook, config, store, payloads, rawRetention, bodyLimit, limiter, logger });
+                return;
+            }
+
             const contentType = String(req.headers['content-type'] ?? '').split(';', 1)[0]?.trim().toLowerCase();
             if (contentType !== 'application/json') {
                 throw fail(415, 'unsupported-media-type', 'content-type 必须是 application/json');
             }
-            const body = readDeliveryBody(await readJsonBody(req, config.maxBodyBytes), config);
+            const body = readDeliveryBody(await readJsonBody(req, bodyLimit), config);
             const mode = body.mode ?? hook.defaultMode;
             // 在 202 之前就拒掉死目标：一个受理了却永远跑不起来的投递，正是这个端点要避免的失败模式。
             await preflight(ctx, agents, hook, mode);
@@ -273,7 +333,7 @@ export function createWebhookHandler(
             })();
             const settle = (status: string, error?: string): void => {
                 store.settleDelivery(hook.id, deliveryId, status, error).catch((writeError: unknown) => {
-                    logger?.warn?.(`[session-inject] could not record delivery ${deliveryId}: ${writeError instanceof Error ? writeError.message : String(writeError)}`);
+                    logger?.warn?.(`[session-webhook] could not record delivery ${deliveryId}: ${writeError instanceof Error ? writeError.message : String(writeError)}`);
                 });
             };
 
@@ -295,11 +355,145 @@ export function createWebhookHandler(
                 (error: unknown) => {
                     const failure = asFailure(error);
                     settle('failed', failure.code);
-                    logger?.warn?.(`[session-inject] delivery ${deliveryId} failed: ${failure.code} ${failure.message}`);
+                    logger?.warn?.(`[session-webhook] delivery ${deliveryId} failed: ${failure.code} ${failure.message}`);
                 },
             );
         } catch (error) {
             sendFailure(res, error);
         }
     };
+}
+
+/** raw 投递分支的依赖集合（从主 handler 透传）。 */
+interface RawDeliveryContext {
+    req: IncomingMessage;
+    res: ServerResponse;
+    url: URL;
+    ctx: Context;
+    agents: AgentsService;
+    hook: HookRecord;
+    config: InjectConfig;
+    store: HookStore;
+    payloads: RawPayloadStore | undefined;
+    rawRetention: RawRetention | undefined;
+    bodyLimit: number;
+    limiter: RateLimiter;
+    logger?: Logger | null;
+}
+
+/** HookRecord 的导入（上面接口用到完整记录）。 */
+
+/**
+ * 处理一次 raw 投递。
+ *
+ * 与 envelope 分支的差异：
+ *   - 不校验 content-type（任意媒体类型，包括空 body）；
+ *   - body 原样字节落盘（在请求路径内同步完成，写失败回 5xx 让调用方重试）；
+ *   - 请求级参数走查询参数（`?mode=` / `?idempotencyKey=`）；
+ *   - 通知消息只含事件描述与载荷位置，不含 URL/token 与 body 内容。
+ */
+async function handleRawDelivery(raw: RawDeliveryContext): Promise<void> {
+    const { req, res, url, ctx, agents, hook, store, payloads, rawRetention, bodyLimit, limiter, logger } = raw;
+    if (payloads === undefined) {
+        throw fail(501, 'raw-unsupported', '本部署没有配置 raw 载荷存储');
+    }
+    const overrides = readQueryOverrides(url);
+    const mode = overrides.mode ?? hook.defaultMode;
+    const body = await readRawBody(req, bodyLimit);
+    // 在 202 之前就拒掉死目标（与 envelope 分支同一口径）。
+    await preflight(ctx, agents, hook, mode);
+
+    limiter.take(hook.id);
+    const { deliveryId, existing } = await store.beginDelivery(hook, overrides.idempotencyKey);
+    if (existing) {
+        sendJson(res, 202, { ok: true, deliveryId, mode, acceptedAt: new Date().toISOString(), format: 'raw', duplicate: true });
+        return;
+    }
+
+    // 请求元数据：磁盘上存完整 path（含 token）与全部请求头原值（含签名头）。
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(req.headers)) {
+        if (value === undefined) continue;
+        headers[name.toLowerCase()] = Array.isArray(value) ? value.join(', ') : String(value);
+    }
+    const contentType = String(req.headers['content-type'] ?? '');
+    // 事件头白名单：值可以进通知消息（短、无凭据）。
+    const eventHeaders: Record<string, string> = {};
+    const otherHeaderNames: string[] = [];
+    for (const name of Object.keys(headers)) {
+        if ((RAW_EVENT_HEADERS as readonly string[]).includes(name)) eventHeaders[name] = headers[name];
+        else otherHeaderNames.push(name);
+    }
+    // 二进制判定：换掉非法 UTF-8 序列后与原文不同即视为二进制。
+    const binary = body.length > 0 && Buffer.compare(body, Buffer.from(body.toString('utf8'), 'utf8')) !== 0;
+
+    // 写盘在请求路径内同步完成：失败回 5xx（外部系统如 GitHub 会重试），
+    // 绝不出现「202 已受理但文件不存在」。
+    let stored;
+    try {
+        stored = await payloads.save(hook.id, {
+            method: req.method ?? 'POST',
+            path: url.pathname,
+            query: url.searchParams.toString(),
+            headers,
+            contentType,
+            receivedAt: new Date().toISOString(),
+            deliveryId,
+            hookName: hook.name,
+        }, body);
+    } catch (error) {
+        const failure = asFailure(error);
+        logger?.warn?.(`[session-webhook] raw delivery ${deliveryId} 落盘失败：${failure.code} ${failure.message}`);
+        throw fail(500, 'payload-write-failed', `载荷落盘失败：${failure.message}`);
+    }
+
+    const acceptedAt = new Date().toISOString();
+    const message = buildRawMessage({
+        hook,
+        method: req.method ?? 'POST',
+        contentType,
+        bodyBytes: body.length,
+        binary,
+        eventHeaders,
+        otherHeaderNames,
+        stored,
+        deliveryId,
+    });
+    const run = (async () => {
+        const target = await resolveTarget(ctx, agents, hook);
+        deliver(target.agent, mode, message);
+        return target;
+    })();
+    const settle = (status: string, error?: string): void => {
+        store.settleDelivery(hook.id, deliveryId, status, error).catch((writeError: unknown) => {
+            logger?.warn?.(`[session-webhook] could not record delivery ${deliveryId}: ${writeError instanceof Error ? writeError.message : String(writeError)}`);
+        });
+    };
+
+    // 惰性清扫：本次投递已入 keep 集，旧文件按 TTL/数量裁剪；失败不影响投递结果。
+    if (rawRetention !== undefined) {
+        payloads.sweep(hook.id, rawRetention).catch(() => {});
+    }
+
+    if (url.searchParams.get('wait') === '1') {
+        try {
+            const target = await run;
+            await settle('delivered');
+            sendJson(res, 200, { ok: true, deliveryId, mode, resumed: target.resumed, delivered: true, format: 'raw', acceptedAt });
+        } catch (error) {
+            await settle('failed', asFailure(error).code);
+            sendFailure(res, error);
+        }
+        return;
+    }
+
+    sendJson(res, 202, { ok: true, deliveryId, mode, format: 'raw', acceptedAt });
+    run.then(
+        () => settle('delivered'),
+        (error: unknown) => {
+            const failure = asFailure(error);
+            settle('failed', failure.code);
+            logger?.warn?.(`[session-webhook] delivery ${deliveryId} failed: ${failure.code} ${failure.message}`);
+        },
+    );
 }

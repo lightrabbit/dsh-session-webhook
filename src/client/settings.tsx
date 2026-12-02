@@ -25,7 +25,7 @@ export const DIRECT_BASE = 'direct';
 const NAME_PATTERN = /^[a-z][a-z0-9-]*$/;
 
 /** 默认接入前缀；仅仅用于配置读不到时给页面一个合理占位。 */
-export const DEFAULT_BASE_PATH = '/api/session-inject';
+export const DEFAULT_BASE_PATH = '/api/session-webhook';
 
 /** Host 配置里三个限额的缺省值（与 `src/host/index.ts` 的 Config 默认值一致）。 */
 export const DEFAULT_LIMITS: Limits = {
@@ -1065,7 +1065,7 @@ export interface SettingsInstallDeps {
  * 把设置页注册到宿主的 `settings.section` 列表席位。
  *
  * `label` 给导航项文案（走 locale 命名空间
- * `session-inject`），`inject` 把 RPC 客户端交给组件，`t` 由 slot 的 locale
+ * `session-webhook`），`inject` 把 RPC 客户端交给组件，`t` 由 slot 的 locale
  * 自动注入。
  *
  * @param ctx 插件 context（只需要 `slots`）。
@@ -1077,16 +1077,16 @@ export function registerSettingsSection(
 ): void {
     ctx.slots.inject('settings.section', () => ctx.slots.register({
         name: 'settings.section',
-        id: 'session-inject.settings',
+        id: 'session-webhook.settings',
         order: 30,
         label: () => deps.t('settings.nav'),
-        locale: 'session-inject',
+        locale: 'session-webhook',
         inject: () => ({ rpc: deps.rpc }),
     }, SettingsSection));
 }
 
 // ── 文案（与主入口的 locale.register 合并注册） ──────────────────────────
-/** 设置页的中英文案；`main.ts` 把它并进 `session-inject` 命名空间。 */
+/** 设置页的中英文案；`main.ts` 把它并进 `session-webhook` 命名空间。 */
 export const SETTINGS_LOCALE: { en: Record<string, string>; zh: Record<string, string> } = {
     en: {
         'settings.nav': 'Webhook endpoints',

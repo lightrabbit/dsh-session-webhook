@@ -2,7 +2,8 @@
 
 > 面向「要在别的项目里用这个插件」的读者。本文只讲**契约**：有哪些工具、参数怎么填、返回什么、
 > 什么会失败、失败后怎么办。实现细节见 `docs/DESIGN.md`。
-> 版本：`dsh-session-webhook@0.2.0`，2026-10-29。
+> 版本：`dsh-session-webhook@0.3.0`，2026-12-02。v0.3 破坏性变更（改名）见
+> [MIGRATION-v0.2-to-v0.3.md](MIGRATION-v0.2-to-v0.3.md)。
 
 ## 0. 一句话
 
@@ -10,7 +11,7 @@
 就能把一条消息投进指定会话。URL 即寻址——投递体里**没有** `sessionId`。
 
 ```
-外部脚本 ──POST──> /api/session-inject/hooks/si_xxxx  ──> 目标会话（steer/queue/passive）
+外部脚本 ──POST──> /api/session-webhook/hooks/si_xxxx  ──> 目标会话（steer/queue/passive）
 ```
 
 ## 1. 三个 agent 工具
@@ -26,11 +27,14 @@
 |---|---|---|---|
 | `name` | string | ✅ | 端点名，当前会话内唯一。会成为消息标签与 urlFile 文件名的一部分 |
 | `tags` | string[] | — | 最多 6 个，仅用于列表过滤与可读性 |
-| `mode` | `steer`\|`queue`\|`passive` | — | 端点默认投递模式，缺省 `steer` |
+| `mode` | `steer`\|`queue`\|`passive` | — | 端点默认投递模式，缺省 `steer`（raw 端点也能在 URL 上用 `?mode=` 每次覆盖） |
+| `format` | `envelope`\|`raw` | — | 端点格式，缺省 `envelope`。raw：任意 content-type/body 原样落盘，会话收到含文件路径的事件通知（GitHub/Slack 等固定 schema 调用方用） |
+| `maxBodyBytes` | integer | — | 该端点自己的请求体上限（字节），≥1024 且 ≤全局上限；缺省跟随全局。要更大先让管理员抬全局 |
 | `reuse` | boolean | — | 同名已存在时是否直接复用（默认 `false` → 报 `name-taken`） |
 
 返回：`{ created, endpoint{...}, defaultBase, urlFiles }`
 - `created: true` = 新建；`created: false` = 命中 `reuse` 复用（**不会**修改已有端点的配置）
+- `endpoint` 含 `format` 与（有覆盖时的）`maxBodyBytes`
 - `urlFiles` 是 `{ 入口名: 绝对路径 }`，把文件内容交给外部脚本即可投递
 - **不返回完整 URL**，只给 `maskedUrl`（前 4 后 4 字符）
 
@@ -38,14 +42,14 @@
 
 **无参数。** 列出当前会话的全部端点（**包括 Web 界面里创建的**）。
 
-每条返回：`id / name / tags / mode / enabled / createdBy(ui|agent) / maskedUrl /
-deliveryCount / lastStatus / urlFiles`。
+每条返回：`id / name / tags / mode / format / maxBodyBytes(有覆盖时) / enabled /
+createdBy(ui|agent) / maskedUrl / deliveryCount / lastStatus / urlFiles`。
 
 空态返回一句提示（不是空数组）。
 
 ### 1.3 `session_webhook_revoke`
 
-撤销当前会话的一条端点，URL 立即失效，urlFile 一并删除。
+撤销当前会话的一条端点，URL 立即失效，urlFile 与 raw 载荷目录一并删除。
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
@@ -138,14 +142,14 @@ content-type: application/json
 
 ### 3.3 自述与能力表
 
-- `GET <basePath>/hooks/<token>` —— 单个端点自述：`name/tags/defaultMode/enabled`、目标是否归档、
-  当前限额。**不回显令牌。**
-- `GET <basePath>` —— 编译期常量能力表（`version/addressing/modes/limits`），无需令牌。
+- `GET <basePath>/hooks/<token>` —— 单个端点自述：`name/tags/defaultMode/format`
+  （及 per-hook `maxBodyBytes`）、目标是否归档、当前生效限额。**不回显令牌。**
+- `GET <basePath>` —— 编译期常量能力表（`version/addressing/modes/formats/limits`），无需令牌。
   **它绝不读注册表**：端点名、标签、会话标题、数量都算枚举泄漏。
 
 ### 3.4 消息形态
 
-会话日志里记成 `kind:'webhook'` + `provider:'session-inject'` + `form:'notice'`，
+会话日志里记成 `kind:'webhook'` + `provider:'session-webhook'` + `form:'notice'`，
 所以 Web UI 渲染成**「收到外部事件」的触发卡**，永远不会显示成用户自己打的字。
 
 正文首行保留端点标签：
@@ -158,6 +162,25 @@ GitHub 仓库有 3 条新通知待处理
 两个副作用值得知道：
 - webhook 消息**不触发**会话标题生成（标题投影只读 `source.kind === 'user'`）；
 - 若不是唤醒消息而只是后续上下文，会渲染成一行可折叠的通知行。
+
+### 3.5 raw 端点的消息形态（v0.3）
+
+raw 端点的通知**没有请求正文**，只有事件描述与载荷位置：
+
+```
+[webhook: gh-notify] (raw)
+收到原始投递：POST，application/json，2389 字节。
+event: x-github-event=push
+载荷已存本机：元数据 …/raw/<hookId>/<deliveryId>.json；原始字节 …/<deliveryId>.body（sha256=…，2389 字节）。
+用 jq / python3 按需读取所需字段，勿整读大文件进上下文。deliveryId=dl_…。
+```
+
+处理守则（**对 agent 的契约**）：
+- 按需取字段：`jq '.action' <deliveryId>.body`；元数据/请求头/sha256 在同名 `.json`；
+- **不要把完整 URL 或 token 写进会话**（消息会发给模型供应商）；
+- **不要整读大 payload**——这正是 raw 落盘的原因；
+- 二进制载荷用 `file`/`xxd`/python3，不用文本工具；
+- 载荷有留存期限（默认 72h / 每端点 200 条）：收到通知尽快处理或摘录关键字段。
 
 ## 4. 错误码总表
 
@@ -178,7 +201,9 @@ GitHub 仓库有 3 条新通知待处理
 | `name-taken` | 409 | 管理/工具 | 同会话已有同名端点（details 带 hookId/maskedUrl） |
 | `ui-owned-endpoint` | 409 | 工具 | 工具不能撤销 UI 建的端点 |
 | `stored-unsupported` | 501 | 投递 | 本 profile 没有组合 `sessionPersistence` |
-| `unsupported-media-type` | 415 | 投递 | `content-type` 不是 `application/json` |
+| `unsupported-media-type` | 415 | 投递 | `content-type` 不是 `application/json`（仅 envelope 端点；raw 端点不校验） |
+| `raw-unsupported` | 501 | 投递 | raw 端点投递但本部署没有载荷存储（配置问题） |
+| `payload-write-failed` | 500 | 投递 | raw 载荷落盘失败（会话不受影响；调用方可重试） |
 | `unknown-session` | 404 | 管理/工具 | 会话 id 不存在（建端点时校验） |
 | `not-found` | 404 | 投递 | 路径不在 `basePath` 下，或 `/hooks/` 后没有令牌 |
 | `no-session` | 400 | 工具 | 调用方没有会话上下文（工具只在会话内可用） |
@@ -222,7 +247,7 @@ GitHub 仓库有 3 条新通知待处理
 
 ## 6. 管理面（Web UI / 自己的前端）
 
-管理方法走 `POST /api/session-inject-rpc`（**不是** `/api` RPC 通道——那个已被 API 网关占用）。
+管理方法走 `POST /api/session-webhook-rpc`（**不是** `/api` RPC 通道——那个已被 API 网关占用）。
 方法名：`hooks/create`、`hooks/list`、`hooks/update`、`hooks/delete`、`config/get`、`config/set`、`config/reset`。
 
 `config/get` 返回**三层视图**，前端据此提示「这个值从哪来」：
@@ -233,7 +258,7 @@ GitHub 仓库有 3 条新通知待处理
   "settings": { },
   "effective":{ "publicBaseUrls": { "direct": "http://..." }, "defaultBase": "direct", "limits": {...} },
   "directOrigin": "http://127.0.0.1:3080",
-  "basePath": "/api/session-inject"
+  "basePath": "/api/session-webhook"
 }
 ```
 
@@ -250,7 +275,7 @@ GitHub 仓库有 3 条新通知待处理
 
 ## 8. 安全边界（对接时别越界）
 
-- 令牌 32 字节随机（`si_` + base64url），**明文**存 `$DSH_HOME/session-inject/hooks.json`（0600）
+- 令牌 32 字节随机（`si_` + base64url），**明文**存 `$DSH_HOME/session-webhook/hooks.json`（0600）
   ——与 `.credentials.yaml` 同一威胁模型。拿到该文件=拿到全部端点
 - urlFile 目录 0700、文件 0600、内容单行
 - **完整 URL 永不进 tool result**（会进 transcript 并发给模型供应商），只有 `maskedUrl` 与文件路径
