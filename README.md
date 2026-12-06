@@ -116,7 +116,7 @@ dsh plugin --profile web add file:./dsh-session-webhook
 
 | 改了什么 | 怎么生效 | 说明 |
 |---|---|---|
-| Host 半（`src/host/**`） | `npm run build` → **重新 import 该插件 entry**（`dsh plugin --profile web remove/add`，或由维护者统一重启 `dsh-web`） | HMR 的 `root: []` 不监听源码模块，改 `lib/index.js` 不会自动重载 |
+| Host 半（`src/host/**`） | `npm run build` → **重新 import 该插件 entry** | 三条路任选：① 有管理权限的会话里用 `plugin_manager` 工具对插件 `set_plugin` 关→开——一步 evict + 重新求值 + fiber 重启，**无需重启进程**（dsh 0.2.2-rc.5 实测）；② `dsh plugin --profile web remove/add`；③ 由维护者统一重启 `dsh-web`。被动 HMR 的 `root: []` 不监听源码模块（改 `lib/index.js` 不会自动重载），但 ① 的管理操作走显式 `hmr.reconcileProfile()`，其比对根包含 `link:` 符号链接目标，磁盘上的变化会被看见 |
 | Client 半（`src/client/**`） | `npm run build` → 已打开的页面由 `client-hmr` 自动换 bundle；**整页刷新 / 新标签页**要等一次 `dsh-web` 重启 | 启动时缓存的产物 URL 不会变；产物必须原子替换（本仓 `build.mjs` 用 tmp+rename） |
 | `package.json`（`exports` / `dsh.*`） | **必须重启进程** | 这些字段只在**启动扫描**时读一次 |
 

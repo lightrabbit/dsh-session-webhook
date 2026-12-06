@@ -164,7 +164,9 @@ RPC 路由、cordis `name`、数据目录）。v0.3 借用户量近零的窗口�
   `window.__ModuleLoader__.load({id, factory})`。
 - 产物路径固定 `lib/index.js` / `lib/client.js`（profile 是 `link:` 安装，路径变了就断）。
 - 验证：`scripts/verify-host.mjs` + `scripts/verify-client.mjs` 离线桩测试；真机验证由 Lead 统一做。
-- 生效：先 `npm run build`。改 Host 半 → 重新 import 该 entry（`dsh plugin remove/add` 或一次进程重启）；
+- 生效：先 `npm run build`。改 Host 半 → 重新 import 该 entry：有管理权限的会话用
+  `plugin_manager` 工具 `set_plugin` 关→开即可（无需重启进程，dsh 0.2.2-rc.5 实测；
+  也可 `dsh plugin remove/add` 或一次进程重启）；
   改 Client 半 → 已打开的页面由常驻的 `client-hmr`（500ms stat 产物 + SSE）自动换 bundle，
   **整页刷新 / 新标签页**在重启前仍可能取到启动时缓存的旧产物 URL（改过 `exports` 时尤其明显）。
   **不要自行重启 dsh-web**（会打断所有在跑的会话）：安装与重载窗口由维护者统一安排。
