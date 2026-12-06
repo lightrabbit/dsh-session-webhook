@@ -43,11 +43,20 @@ export interface InjectConfig {
     readonly storeFile: string;
 }
 
-/** WebServer.register 的入参：一条 prefix 路由。 */
+/**
+ * WebServer.register 的入参：一条 prefix 路由。
+ *
+ * `auth` 声明路由的鉴权档：本插件端点以 URL 内 token 为唯一凭证，必须匿名可达。
+ * 宿主 0.2.3 起 WebServer 新增该字段且缺省为 required（走浏览器登录态），不传会使
+ * 外部脚本 POST 全部 401；更早的宿主（≤0.2.2-rc.x）没有该字段，register 对未知
+ * 属性不做校验，多余字段被原样忽略。因此无条件传 `auth: 'anonymous'` 在两个
+ * 版本上都安全，并提前排掉升级后的潜伏雷。
+ */
 export interface PrefixRoute {
     readonly kind: 'prefix';
     readonly path: string;
     readonly handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
+    readonly auth: 'anonymous';
 }
 
 /** 宿主 WebServer 服务：注册 prefix 路由 + 读取本进程对外 origin。 */

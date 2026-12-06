@@ -263,7 +263,8 @@ export async function apply(ctx: Context, rawConfig: SessionInjectConfigInput): 
     });
     // 委派层：`config/set` 后换掉 currentHandler，路由注册不用动（(kind,path) 不能重复注册）。
     const handler = (req: IncomingMessage, res: ServerResponse): Promise<void> => currentHandler(req, res);
-    ctx.effect(() => webServer.register({ kind: 'prefix', path: basePath, handler }),
+    // auth:'anonymous'：URL 即凭证，端点必须对外部脚本匿名可达（见 PrefixRoute 注释）。
+    ctx.effect(() => webServer.register({ kind: 'prefix', path: basePath, handler, auth: 'anonymous' }),
         `session-webhook: ${basePath}`);
 
     /**
