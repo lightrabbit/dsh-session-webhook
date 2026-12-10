@@ -162,28 +162,31 @@ async function mountResumedPreset(ctx: Context, agentCtx: Context, agent: LiveAg
     await presets.mount(agentCtx, projections.stateOf(agent.session, 'agentPreset') ?? undefined);
 }
 
-/** 冷恢复时传给 Agent 的路由种子。 */
-interface RouteSeed {
-    readonly provider?: string;
-    readonly model?: string;
-}
+
 
 /**
  * 给冷恢复的 Agent 补上它这个会话上次用的模型路由。
+
  *
  * driver 从 AgentOptions 解析 provider/model，并从同一份 options 渲染 `{{model}}`，
  * 所以不带路由的 resume 会在第一轮就挂在 'prompt variable "{{model}}" has no value'。
  * 下面这两个 Agent 作用域监听器与 Web 会话控制器装的是同一套（installModelSelection），
  * 差别只有一点：它们只在「下游还没有人选定」时兜底。
  *
- * 传给 resume 的种子就是循环后面每次请求的路由，因此「请求里的值还等于种子」等价于
- * 「还没有后来的权威改过它」。等 Web 会话控制器挂上自己的选择（例如用户打开这个会话
- * 切了模型），请求就不再等于种子，这两个监听器自动让位，不会把旧路由钉死。
+ * 传给 resume 的种子就是循环后面每次请求的路由，等 Web 会话控制器挂上自己的
+ * 选择（例如用户打开这个会话切了模型），这两个监听器自动让位，不会把旧路由钉死。
+ *
+ * ⚠️ 2026-12-10 fix：`untouched` 不再把「等于种子」当「没人选过」。resume 现在
+ * 必带具体种子（至少是 profile 默认值），而循环的 `model.current()` 会解析出已
+ * 记录的 selection——包括恰好等于 profile 默认值的那次选择。把「等于种子」当
+ * 「没人选过」恰好误读这个场景：用户选中默认 provider/model，守卫仍然触发，
+ * 过期的 last-used 路由把请求改写回旧值，撞上 `agent/request proposed ...
+ * after step preparation fixed ...`。现在只有真正缺失（undefined）才算 untouched。
  *
  * 内联而不是从 `@deepseek-ai/dsh-agent` import：插件解析的是自己那份 `@deepseek-ai/*`
  * 依赖副本，不依赖 dsh-agent。
  */
-function installSessionRoute(ctx: Context, agent: LiveAgent, seed: RouteSeed): void {
+function installSessionRoute(ctx: Context, agent: LiveAgent): void {
     const header = agent.session.requestHeader();
     const config = header?.config;
     const route: ModelSelection | undefined = config === undefined
@@ -196,14 +199,14 @@ function installSessionRoute(ctx: Context, agent: LiveAgent, seed: RouteSeed): v
         };
     if (route === undefined) return;
 
-    /** 值缺失、或仍等于 resume 传下去的种子。 */
-    const untouched = (value: unknown, seeded: string | undefined): boolean => value === undefined || value === seeded;
+    /** 值真正缺失才算 untouched（绝不把「等于种子」当没人选过）。 */
+    const untouched = (value: unknown): boolean => value === undefined;
     const bus: AgentEventBus = agent.ctx;
 
     bus.on('system-prompt/assemble', async (_assembly: AssembledPrompt, _context: unknown, next) => {
         const assembled = await next();
         const variables = assembled.variables ?? {};
-        if (!untouched(variables.provider, seed.provider) || !untouched(variables.model, seed.model)) return assembled;
+        if (!untouched(variables.provider) || !untouched(variables.model)) return assembled;
         return {
             ...assembled,
             variables: {
@@ -216,7 +219,7 @@ function installSessionRoute(ctx: Context, agent: LiveAgent, seed: RouteSeed): v
 
     bus.on('agent/request', async (_payload: unknown, next) => {
         const resolved: ResolvedAgentRequest = await next();
-        if (!untouched(resolved.provider, seed.provider) || !untouched(resolved.model, seed.model)) return resolved;
+        if (!untouched(resolved.provider) || !untouched(resolved.model)) return resolved;
         // 只丢掉继承来的 reasoningEffort，由下面按 route 重新决定；其余字段原样透传。
         const { reasoningEffort: _inherited, ...rest } = resolved;
         const rebound: ResolvedAgentRequest = {
@@ -259,10 +262,6 @@ export async function resolveTarget(
     }
     // 冷恢复必须带模型路由；profile 默认值就是 Web 会话控制器在装自己的选择之前用的那个种子。
     const fallback = (ctx.get('agentDefaultModel') as AgentDefaultModelService | undefined)?.currentSelection();
-    const seed: RouteSeed = {
-        provider: fallback?.provider,
-        model: fallback?.model,
-    };
     const handle = await (async () => {
         try {
             return await agents.resume({
@@ -281,7 +280,7 @@ export async function resolveTarget(
             throw resumeFailure(hook.sessionId, error);
         }
     })();
-    installSessionRoute(ctx, handle.agent, seed);
+    installSessionRoute(ctx, handle.agent);
     return { agent: handle.agent, resumed: true };
 }
 
