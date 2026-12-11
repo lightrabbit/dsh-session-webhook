@@ -10,8 +10,8 @@
 1. 仓库 Settings → Environments → `npm-publish`，启用 **Required reviewers**，指定维护者。
 2. **Deployment branches and tags** 选择受保护的 tag，并添加 `v*.*.*`。
 3. `master` 分支保护启用：要求 PR、CI 的 `构建与离线测试`、**Require signed commits**、
-   禁止 force-push 和删除分支。仓库设置只保留 **merge commit**：GitHub 的 rebase/squash
-   会重写提交，无法保留维护者的 SSH 签名。
+   禁止 force-push 和删除分支。若开启 squash / rebase 合并，GitHub 网页产生的未签名新提交
+   会被签名门禁拒绝；只有确能提供已签名提交时才使用这两种方式，常规流程用 merge commit。
 4. 签名私钥仅保存在维护者的安全存储中；GitHub Actions 不需要、也绝不能取得签名私钥。
 
 ### npm

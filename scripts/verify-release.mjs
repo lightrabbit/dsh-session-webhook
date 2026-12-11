@@ -21,7 +21,9 @@ function verifySshSignature(kind, ref, owner) {
     }
     const keys = gh(`users/${owner}/ssh_signing_keys`);
     if (!Array.isArray(keys) || keys.length === 0) throw new Error('维护者在 GitHub 没有登记 SSH 签名公钥');
-    const identity = git(['show', '-s', '--format=%ce', ref]);
+    const identity = kind === 'tag'
+        ? git(['for-each-ref', `refs/tags/${ref}`, '--format=%(taggeremail:trim)'])
+        : git(['show', '-s', '--format=%ce', ref]);
     if (!/^[^@\s]+@[^@\s]+$/.test(identity)) throw new Error(`无法识别签名身份：${identity}`);
     const account = gh(`users/${owner}`);
     if (account.type !== 'User' || account.login !== owner) throw new Error('维护者 GitHub 账户异常');
