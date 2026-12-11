@@ -35,7 +35,7 @@ jobs:
       - name: 校验 tag、签名、版本和提交历史
         env:
           GH_TOKEN: ${{ github.token }}
-        run: git config gpg.format ssh && node scripts/verify-release.mjs --ci
+        run: git config gpg.format ssh && node scripts/verify-release.mjs --ci --identity-only
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24

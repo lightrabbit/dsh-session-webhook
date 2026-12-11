@@ -77,7 +77,8 @@ tag 只触发 `Release → 校验签名并构建发布候选`，并不授予 npm
 3. 拉取维护者登记在 GitHub 的 **SSH Signing keys**，离线验证 HEAD 和 annotated tag 的签名；
    作者、提交者、tag 签名者必须属于同一签名身份。
 4. 查询 npm，确认目标版本尚未发布。
-5. 用锁文件执行 `npm ci`，跑 build / typecheck / host / client / health 全套离线用例。
+5. 用锁文件执行 `npm ci`，跑 build / typecheck / host / client / health 全套离线用例；
+   在构建产物生成后再检查 npm pack 的必要文件，避免误用 checkout 前的空 `lib/`。
 6. 生成 `.tgz` 候选包，检查必要文件，计算 SHA-256，并保存为 Actions artifact。
 7. 在运行摘要中列出版本、commit、包哈希和本次提交。
 

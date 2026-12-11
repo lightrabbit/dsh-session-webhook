@@ -9,6 +9,8 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const repository = pkg.repository?.url?.match(/github\.com\/([^/]+\/[^/.]+)(?:\.git)?$/)?.[1];
 if (!repository) throw new Error('package.json 缺少有效的 GitHub repository');
 const ci = process.argv.includes('--ci');
+const identityOnly = process.argv.includes('--identity-only');
+if (identityOnly && !ci) throw new Error('--identity-only 只能与 --ci 一起使用');
 const gh = (path) => JSON.parse(execFileSync('gh', ['api', path], { encoding: 'utf8' }));
 
 function git(args) {
@@ -76,6 +78,7 @@ if (ci) {
     if (existing.version) throw new Error(`npm 已存在 ${pkg.name}@${pkg.version}`);
     if (existing.error?.code !== 'E404') throw new Error(`npm 版本查询失败：${existing.error?.summary ?? '未知错误'}`);
     console.log('发布身份、tag、签名、master HEAD 与 npm 版本校验通过');
+    if (identityOnly) process.exit(0);
 } else {
     if (git(['status', '--porcelain'])) throw new Error('工作区不干净');
     for (const file of ['lib/index.js', 'lib/client.js']) {
