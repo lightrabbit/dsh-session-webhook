@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-webhook",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "type": "module",
   "description": "Per-session webhook endpoints for DeepSeek Harness: named, revocable URLs that deliver one message into exactly one session.",
   "keywords": [
