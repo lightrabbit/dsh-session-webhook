@@ -48,7 +48,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         const candidate = verifyPackage(file, version, sha256);
         const spec = process.env.RELEASE_NPM;
         if (spec !== 'npm@11.15.0') throw new Error('发布 npm CLI 必须固定为已验证版本');
-        const npmArgs = ['exec', '--yes', '--ignore-scripts', '--package', spec, '--'];
+        // `--` 之后首先是包提供的二进制名（npm 包只有 npm/npx），再跟子命令。
+        // 注意：--ignore-scripts 会以 npm_config_* 透传给内层 npm publish；
+        // 本包没有 publish 类 lifecycle script，故无影响，属有意为之。
+        const npmArgs = ['exec', '--yes', '--ignore-scripts', '--package', spec, '--', 'npm'];
         const existing = await queryVersion(version);
         if (existing) {
             if (existing.integrity !== candidate.integrity || !existing.signatures?.length) {
