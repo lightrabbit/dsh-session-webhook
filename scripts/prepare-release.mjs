@@ -39,6 +39,17 @@ const next = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).ver
 const tag = `v${next}`;
 assert(!git(['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`], true), `本地已有 tag：${tag}`);
 assert(!git(['ls-remote', '--exit-code', '--tags', 'origin', `refs/tags/${tag}`], true), `远端已有 tag：${tag}`);
+const registryResult = (() => {
+    try {
+        return JSON.parse(execFileSync('npm', ['view', `${pkg.name}@${next}`, 'version', '--json'], {
+            cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+        }));
+    } catch (error) {
+        return JSON.parse(error.stdout);
+    }
+})();
+assert(!registryResult.version, `npm 已有版本 ${next}`);
+assert(registryResult.error?.code === 'E404', `npm 版本查询失败：${registryResult.error?.summary ?? '未知错误'}`);
 const contract = resolve(root, 'docs/TOOL-CONTRACT.md');
 const before = readFileSync(contract, 'utf8');
 const versionLine = `> 版本：\`${pkg.name}@${next}\`，${new Date().toISOString().slice(0, 10)}。`;

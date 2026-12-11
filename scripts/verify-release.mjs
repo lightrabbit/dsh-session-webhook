@@ -67,9 +67,14 @@ if (ci) {
     if (git(['rev-parse', 'HEAD']) !== git(['rev-parse', 'origin/master'])) {
         throw new Error('版本提交必须先成为 master 的 HEAD');
     }
-    const result = JSON.parse(execFileSync('npm', ['view', `${pkg.name}@${pkg.version}`, 'version', '--json'], { encoding: 'utf8' }));
-    if (result.version) throw new Error(`npm 已存在 ${pkg.name}@${pkg.version}`);
-    if (result.error?.code !== 'E404') throw new Error(`npm 版本查询失败：${result.error?.summary ?? '未知错误'}`);
+    let existing;
+    try {
+        existing = JSON.parse(execFileSync('npm', ['view', `${pkg.name}@${pkg.version}`, 'version', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+    } catch (error) {
+        existing = JSON.parse(error.stdout);
+    }
+    if (existing.version) throw new Error(`npm 已存在 ${pkg.name}@${pkg.version}`);
+    if (existing.error?.code !== 'E404') throw new Error(`npm 版本查询失败：${existing.error?.summary ?? '未知错误'}`);
     console.log('发布身份、tag、签名、master HEAD 与 npm 版本校验通过');
 } else {
     if (git(['status', '--porcelain'])) throw new Error('工作区不干净');
