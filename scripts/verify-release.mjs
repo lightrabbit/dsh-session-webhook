@@ -58,7 +58,7 @@ if (ci) {
     verifySshSignature('tag', tag, repository.split('/')[0]);
     if (git(['rev-parse', `${tag}^{}`]) !== head) throw new Error('tag 必须指向 HEAD 提交');
     if (git(['cat-file', '-t', tag]) !== 'tag') throw new Error('只允许带维护者签名的 annotated tag');
-    if (git(['for-each-ref', `refs/tags/${tag}`, '--format=%(taggeremail)']) !== git(['show', '-s', '--format=%ce', 'HEAD'])) {
+    if (git(['for-each-ref', `refs/tags/${tag}`, '--format=%(taggeremail:trim)']) !== git(['show', '-s', '--format=%ce', 'HEAD'])) {
         throw new Error('tag 签名者与 HEAD 提交者必须一致');
     }
     git(['merge-base', '--is-ancestor', 'HEAD', 'origin/master']);

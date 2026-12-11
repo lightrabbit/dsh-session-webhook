@@ -25,8 +25,9 @@
 | Repository | `dsh-session-webhook` |
 | Workflow filename | `release.yml` |
 | Environment name | `npm-publish` |
+| Allowed actions | 显式勾选 **npm publish**（不能只保留默认的 stage publish） |
 
-这里 **不能留空 Environment**。发布 job 只有在 `npm-publish` 环境审批通过后才会获得
+这里 **不能留空 Environment**，Allowed actions 也不能只保留默认的 stage 权限。发布 job 只有在 `npm-publish` 环境审批通过后才会获得
 `id-token: write` 与 npm 的短期 OIDC 身份；本仓不保存 `NPM_TOKEN`。npm 包的版本不可覆盖，
 不要尝试重发同版本。
 
@@ -84,8 +85,9 @@ tag 只触发 `Release → 校验签名并构建发布候选`，并不授予 npm
 ## 4. 批准后发生什么
 
 `publish` job 才进入 `npm-publish` 环境并取得最小权限。它只下载候选 artifact、检查
-SHA-256 和包内版本，再执行 `npm publish <候选包> --provenance`：**不重新 checkout 源码、
-不重新安装依赖、不重新构建、不运行 prepare**。随后用同一个 tarball 创建 GitHub Release。
+SHA-256 和包内版本，再执行 `npm publish <候选包> --provenance`：**不重新构建、不运行
+项目依赖安装或 prepare**。随后用同一个 tarball 创建 GitHub Release。为支持 npm OIDC，
+发布 job 会以 `--ignore-scripts` 单独安装固定版本的 npm CLI，不安装本插件的依赖。
 
 Actions 使用固定 commit SHA，构建 job 只有 `contents: read`，只有发布 job 具有
 `contents: write` / `id-token: write`。审批人能确认的字节就是最终发布的字节。
@@ -95,7 +97,8 @@ Actions 使用固定 commit SHA，构建 job 只有 `contents: read`，只有发
 - 人工审批降低恶意 tag 直接发供应链包的风险，但不能替代分支保护、安全的私钥存储、
   GitHub 账户 2FA 或另一人的独立代码审查。
 - 若已推送错误 tag，先拒绝审批；不要删除已发布版本。代码缺陷通过新的签名 patch 版本修复。
-- npm 成功而 Release 失败时，先修复权限或 Release 创建步骤，再重跑失败的 Release 步骤；
-  不得再次执行已经成功的 npm 发布步骤。
+- npm 成功而 Release 失败时，重跑失败的 `release` job：复用原候选 artifact 与哈希，不重新
+  执行 npm 发布，也不要求 master 永远停在原提交。`release` 单独使用无 OIDC 的 `github-release`
+  环境；npm 发布 job 的完整性恢复检查是额外防线。
 - 发布只交付 npm / GitHub Release，**不安装到任何 DSH 实例，也不重启宿主服务**。
 - 发布后检查 npm 的版本与 provenance、GitHub Release 附件、tag/commit 的 `Verified` 状态。

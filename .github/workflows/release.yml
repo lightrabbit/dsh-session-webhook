@@ -4,18 +4,13 @@ on:
   push:
     tags: ['v*.*.*']
 
-# 即使 tag 包含其它分支，也只允许发布受保护 master 的 HEAD。
-env:
-  NPM_VERSION: 11.15.0
+# 构建 job 只有读权限；OIDC 与写权限只在人工批准后的 publish job 出现。
 permissions:
   contents: read
 
 concurrency:
   group: npm-publish
   cancel-in-progress: false
-
-env:
-  NPM_VERSION: 11.15.0
 
 jobs:
   candidate:
@@ -40,7 +35,7 @@ jobs:
       - name: 校验 tag、签名、版本和提交历史
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/verify-release.mjs --ci
+        run: git config gpg.format ssh && node scripts/verify-release.mjs --ci
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
@@ -66,9 +61,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           printf '发布候选：%s\nSHA-256：%s\n' "$package" "$sha256"
       - name: 保存审批所需的完整信息
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
+          # 摘要保留 Markdown 代码标记；Bash 变量在后续命令展开。
+          # shellcheck disable=SC2016
           {
             echo '# 发布候选'
             echo
@@ -76,7 +71,7 @@ jobs:
             echo '- 提交：`${{ github.sha }}`'
             echo '- 包 SHA-256：`${{ steps.candidate.outputs.sha256 }}`'
             echo
-            echo '## 本次提交'
+            echo "## 本次提交"
             echo
             echo '```text'
             previous="$(git tag --list 'v*.*.*' --sort=-version:refname | grep -Fxv "${GITHUB_REF_NAME}" | head -1 || true)"
@@ -99,16 +94,28 @@ jobs:
       name: npm-publish
       url: https://www.npmjs.com/package/dsh-session-webhook
     permissions:
-      contents: write
+      contents: read
       id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: npm-candidate-${{ needs.candidate.outputs.version }}
           path: release
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
+      - name: 防止批准后提交或 tag 已漂移
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          test "$(git rev-parse origin/master)" = "${{ github.sha }}"
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/$(git rev-parse "${GITHUB_REF_NAME}")" --jq '.object.sha')" = "${{ github.sha }}"
       - name: 校验候选包并发布到 npm
         env:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
@@ -119,19 +126,57 @@ jobs:
           test -f "$package"
           printf '%s  %s\n' "$EXPECTED_SHA256" "$package" | sha256sum --check
           test "$(tar -xOf "$package" package/package.json | node -e "let s='';process.stdin.on('data',c=>s+=c).on('end',()=>console.log(JSON.parse(s).version))")" = "$EXPECTED_VERSION"
-          npm install --global --ignore-scripts --install-links=false --prefix release/npm-cli "npm@${NPM_VERSION}"
-          test "$(node release/npm-cli/lib/node_modules/npm/bin/npm-cli.js --version)" = "$NPM_VERSION"
-          node release/npm-cli/lib/node_modules/npm/bin/npm-cli.js publish "$package" --provenance
+          npm install --ignore-scripts --install-links=false --prefix release/npm-cli "npm@11.15.0"
+          test "$(node release/npm-cli/lib/node_modules/npm/bin/npm-cli.js --version)" = "11.15.0"
+          existing="$(node release/npm-cli/lib/node_modules/npm/bin/npm-cli.js view "dsh-session-webhook@${EXPECTED_VERSION}" dist --json)"
+          if [ "$existing" != "" ]; then
+            # 这是 JavaScript 源码，不是 shell 变量引用。
+            # shellcheck disable=SC2016
+            EXISTING="$existing" node -e '
+              const { readFileSync } = require("node:fs");
+              const { createHash } = require("node:crypto");
+              const dist = JSON.parse(process.env.EXISTING);
+              if (!dist || !dist.integrity || !dist.signatures?.length) throw new Error("已存在版本缺少完整性信息或发布签名，拒绝复用");
+              const digest = createHash("sha512").update(readFileSync("release/dsh-session-webhook-" + process.env.EXPECTED_VERSION + ".tgz")).digest("base64");
+              if (dist.integrity !== `sha512-${digest}`) throw new Error("npm 已有版本的包字节与本候选不同，拒绝续跑");
+            '
+          else
+            node release/npm-cli/lib/node_modules/npm/bin/npm-cli.js publish "$package" --provenance
+          fi
+
+  release:
+    name: 创建 GitHub Release
+    needs: [candidate, publish]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-release
+      url: https://github.com/${{ github.repository }}/releases
+    permissions:
+      contents: write
+      id-token: none
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-candidate-${{ needs.candidate.outputs.version }}
+          path: release
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
-      - name: 创建 GitHub Release 并附同一个候选包
+      - name: 只根据已批准的同一候选包创建 Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.candidate.outputs.version }}
           TAG: ${{ needs.candidate.outputs.tag }}
+          SHA256: ${{ needs.candidate.outputs.sha256 }}
         run: |
+          package="release/dsh-session-webhook-${VERSION}.tgz"
+          printf '%s  %s\n' "$SHA256" "$package" | sha256sum --check
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/$(git rev-parse "${GITHUB_REF_NAME}")" --jq '.object.sha')" = "${{ github.sha }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$package" --clobber
+            exit 0
+          fi
           previous="$(git tag --list 'v*.*.*' --sort=-version:refname | grep -Fxv "$TAG" | head -1 || true)"
           if [ -n "$previous" ]; then range="${previous}..${TAG}"; else range="$TAG"; fi
           {
@@ -145,4 +190,4 @@ jobs:
             echo '- 发布包由审批前 job 构建，审批后仅校验 SHA-256，不重新构建。'
             echo "- npm：https://www.npmjs.com/package/dsh-session-webhook/v/${VERSION}"
           } > release/notes.md
-          gh release create "$TAG" release/*.tgz --verify-tag --title "$TAG" --notes-file release/notes.md
+          gh release create "$TAG" "$package" --verify-tag --title "$TAG" --notes-file release/notes.md

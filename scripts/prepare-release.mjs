@@ -24,9 +24,9 @@ assert(git(['config', '--get', 'commit.gpgsign']) === 'true', '必须开启 comm
 assert(git(['config', '--get', 'gpg.format']) === 'ssh', '本仓发布使用 SSH 签名');
 assert(git(['config', '--get', 'tag.gpgsign']) === 'true', '必须开启 tag.gpgsign');
 git(['fetch', 'origin', 'master', '--tags']);
-assert(!git(['rev-list', '--left-right', '--count', 'origin/master...HEAD']).split(/\s+/).some((n) => n !== '0'), '先同步远端 master，避免覆盖他人的提交');
+assert(git(['rev-list', '--left-right', '--count', 'origin/master...HEAD']).split(/\s+/)[0] === '0', '远端 master 有本地未包含的提交，先同步以免覆盖');
 for (const ref of ['HEAD', 'origin/master']) {
-    const args = ref === 'HEAD' ? ['--branches', '--not', '--remotes'] : [];
+    const args = ref === 'HEAD' ? ['HEAD', '--not', 'origin/master'] : [];
     for (const commit of git(['rev-list', ...args, ref]).split('\n').filter(Boolean)) {
         assert(['G', 'U'].includes(git(['show', '-s', '--format=%G?', commit])), `提交未通过签名验证：${commit}`);
     }
