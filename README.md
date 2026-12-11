@@ -77,6 +77,8 @@ systemctl restart dsh-web.service      # Host 半只在这之后才会加载新�
 
 源码仓库：[lightrabbit/dsh-session-webhook](https://github.com/lightrabbit/dsh-session-webhook)。
 
+维护者发布请走 [签名 tag + 人工审批流程](docs/RELEASING.md)；不要在开发机手工 `npm publish`。
+
 **从 GitHub 源码安装**（`github:` 形态）：
 
 ```bash

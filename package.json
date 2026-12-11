@@ -11,6 +11,18 @@
     "session"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lightrabbit/dsh-session-webhook.git"
+  },
+  "homepage": "https://github.com/lightrabbit/dsh-session-webhook#readme",
+  "bugs": {
+    "url": "https://github.com/lightrabbit/dsh-session-webhook/issues"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
@@ -34,7 +46,9 @@
     "prepare": "node build.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node scripts/verify-host.mjs && node scripts/verify-client.mjs && node scripts/verify-health-contract.mjs",
-    "check": "npm run build && npm run typecheck && npm test"
+    "check": "npm run build && npm run typecheck && npm test",
+    "release:prepare": "node scripts/prepare-release.mjs",
+    "release:verify": "node scripts/verify-release.mjs"
   },
   "dsh": {
     "bundle": {

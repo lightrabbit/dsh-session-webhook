@@ -6,6 +6,10 @@
 
 ## 提交信息
 
+- **所有提交都必须使用维护者已登记到 GitHub 的 SSH 公钥签名。** 保持
+  `commit.gpgsign=true`、`tag.gpgsign=true`、`gpg.format=ssh`；推送前用
+  `git log --show-signature` 检查。禁止把未签名提交合入 `master`。
+- 发布必须走 `docs/RELEASING.md` 的签名 tag + 人工审批链，禁止手工 `npm publish`。
 - **必须用简体中文。** 格式 `type(scope): 中文描述`，`type` 与 `scope` 保留英文，例如
   `fix(delivery): 修正 raw 端点 415 判定`、`docs(migration): 补充数据目录迁移步骤`。
 - 正文也用中文；可夹代码标识符、路径、协议字段的原文。

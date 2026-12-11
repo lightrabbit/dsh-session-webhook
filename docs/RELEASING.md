@@ -1,0 +1,101 @@
+# 发布手册：签名 tag + 人工审批
+
+本仓的发布物是公共 npm 包 `dsh-session-webhook`。发布采用 **签名版本提交、签名 tag、
+不可变候选包、GitHub 人工审批、npm OIDC** 五层约束；禁止从开发机直接 `npm publish`。
+
+## 1. 一次性配置
+
+### GitHub
+
+1. 仓库 Settings → Environments → `npm-publish`，启用 **Required reviewers**，指定维护者。
+2. **Deployment branches and tags** 选择受保护的 tag，并添加 `v*.*.*`。
+3. `master` 分支保护启用：要求 PR、CI 的 `构建与离线测试`、**Require signed commits**、
+   禁止 force-push 和删除分支。仓库设置只保留 **merge commit**：GitHub 的 rebase/squash
+   会重写提交，无法保留维护者的 SSH 签名。
+4. 签名私钥仅保存在维护者的安全存储中；GitHub Actions 不需要、也绝不能取得签名私钥。
+
+### npm
+
+在包的 Settings → Trusted Publisher 配置：
+
+| 字段 | 值 |
+|---|---|
+| Provider | GitHub Actions |
+| Organization or user | `lightrabbit` |
+| Repository | `dsh-session-webhook` |
+| Workflow filename | `release.yml` |
+| Environment name | `npm-publish` |
+
+这里 **不能留空 Environment**。发布 job 只有在 `npm-publish` 环境审批通过后才会获得
+`id-token: write` 与 npm 的短期 OIDC 身份；本仓不保存 `NPM_TOKEN`。npm 包的版本不可覆盖，
+不要尝试重发同版本。
+
+## 2. 准备签名版本提交
+
+维护者先配置本地签名（公钥必须已经作为 **Signing key** 添加到 GitHub，而不是仅作为
+Authentication key）：
+
+```bash
+git config --global user.signingkey /path/to/public-signing-key.pub
+git config --global gpg.format ssh
+git config --global commit.gpgsign true
+git config --global tag.gpgsign true
+# 本机校验签名时，需在 gpg.ssh.allowedsignersfile 中列出签名邮箱和对应公钥。
+```
+
+在正常提交和推送完功能代码、PR 已合并且 CI 全绿后，运行：
+
+```bash
+npm run release:prepare -- patch   # 或 minor / major
+```
+
+脚本要求工作区干净、位于与远端完全同步的 `master`，检查提交签名、执行 `npm ci` 和
+`npm run check`，更新 `package.json` / `package-lock.json` / `docs/TOOL-CONTRACT.md`，
+创建**签名版本提交**与**签名 annotated tag**，但不推送、不发布。
+
+先审查，再按固定顺序推送：
+
+```bash
+git log --show-signature -1
+git verify-tag vX.Y.Z
+git push origin master
+git push origin vX.Y.Z
+```
+
+**必须先推 `master` 再推 tag。** 发布 CI 要求 tag 指向的提交就是远端 `master` 的 HEAD，
+防止给游离提交或未合入代码发包。用 `--follow-tags` 一次性推送不符合本流程。
+
+## 3. 人工审批前能确认什么
+
+tag 只触发 `Release → 校验签名并构建发布候选`，并不授予 npm 发包能力。该 job 会：
+
+1. 验证 tag 必须是 `vX.Y.Z`、指向远端 `master` HEAD，且包版本等于 tag 版本。
+2. 通过 GitHub REST API 确认 HEAD 提交显示 `verified: true`、`reason: valid`。
+3. 拉取维护者登记在 GitHub 的 **SSH Signing keys**，离线验证 HEAD 和 annotated tag 的签名；
+   作者、提交者、tag 签名者必须属于同一签名身份。
+4. 查询 npm，确认目标版本尚未发布。
+5. 用锁文件执行 `npm ci`，跑 build / typecheck / host / client / health 全套离线用例。
+6. 生成 `.tgz` 候选包，检查必要文件，计算 SHA-256，并保存为 Actions artifact。
+7. 在运行摘要中列出版本、commit、包哈希和本次提交。
+
+核对摘要和 diff 后，到 Actions 的该次运行点击 **Review deployments → Approve and deploy**。
+拒绝审批不会产生 npm 版本或 GitHub Release。
+
+## 4. 批准后发生什么
+
+`publish` job 才进入 `npm-publish` 环境并取得最小权限。它只下载候选 artifact、检查
+SHA-256 和包内版本，再执行 `npm publish <候选包> --provenance`：**不重新 checkout 源码、
+不重新安装依赖、不重新构建、不运行 prepare**。随后用同一个 tarball 创建 GitHub Release。
+
+Actions 使用固定 commit SHA，构建 job 只有 `contents: read`，只有发布 job 具有
+`contents: write` / `id-token: write`。审批人能确认的字节就是最终发布的字节。
+
+## 5. 边界与故障处理
+
+- 人工审批降低恶意 tag 直接发供应链包的风险，但不能替代分支保护、安全的私钥存储、
+  GitHub 账户 2FA 或另一人的独立代码审查。
+- 若已推送错误 tag，先拒绝审批；不要删除已发布版本。代码缺陷通过新的签名 patch 版本修复。
+- npm 成功而 Release 失败时，先修复权限或 Release 创建步骤，再重跑失败的 Release 步骤；
+  不得再次执行已经成功的 npm 发布步骤。
+- 发布只交付 npm / GitHub Release，**不安装到任何 DSH 实例，也不重启宿主服务**。
+- 发布后检查 npm 的版本与 provenance、GitHub Release 附件、tag/commit 的 `Verified` 状态。

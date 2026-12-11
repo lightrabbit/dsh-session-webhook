@@ -16,6 +16,7 @@ hooks.json.bak*
 settings.json
 urls/
 dist/
+release/
 coverage/
 .DS_Store
 
@@ -23,5 +24,5 @@ coverage/
 /client.js
 
 # 构建产物不入库：npm 包发布时由 prepare 打进 tarball；git 依赖安装时由 prepare 现场构建
+# 依赖锁必须入库：CI 用 npm ci 安装经过审核的确定版本。
 /lib/
-package-lock.json
