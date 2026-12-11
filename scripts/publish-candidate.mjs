@@ -7,22 +7,19 @@ import { basename, resolve } from 'node:path';
 const name = 'dsh-session-webhook';
 
 /** npm 对未发布版本用 E404 + 非零退出码表达，stdout 才是稳定的机器可读结果。 */
-export function queryVersion(npm, version) {
-    let result;
-    try {
-        result = JSON.parse(execFileSync(npm, ['view', `${name}@${version}`, 'dist', '--json'], {
-            encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-        }));
-    } catch (error) {
-        if (typeof error.stdout !== 'string') throw error;
-        result = JSON.parse(error.stdout);
+export async function queryVersion(npm, version, prefix = []) {
+    // registry 的逐版本文档对未发布版本返回稳定 HTTP 404，避免 npm CLI 的日志格式差异。
+    const response = await fetch(`https://registry.npmjs.org/${name}/${version}`, {
+        headers: { accept: 'application/json', 'user-agent': 'dsh-session-webhook-release' },
+        signal: AbortSignal.timeout(30_000),
+    });
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`npm registry 查询失败：HTTP ${response.status}`);
+    const result = await response.json();
+    if (result.name !== name || result.version !== version || typeof result.dist?.integrity !== 'string') {
+        throw new Error('npm registry 响应名称、版本或完整性字段不符');
     }
-    if (result.error) {
-        if (result.error.code === 'E404') return null;
-        throw new Error(`npm 版本查询失败：${result.error.code} ${result.error.summary}`);
-    }
-    if (typeof result.integrity !== 'string') throw new Error('npm 响应缺少完整性信息');
-    return result;
+    return result.dist;
 }
 
 export function verifyPackage(file, version, sha256) {
@@ -41,20 +38,22 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (args[0] === '--query-only') {
         const version = args[1];
         if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) throw new Error('用法：--query-only X.Y.Z');
-        const result = queryVersion('npm', version);
+        const result = await queryVersion('npm', version);
         console.log(result ? `npm 已存在 ${version}` : `npm 尚无 ${version}，允许作为新版本`);
     } else {
         const [file, version, sha256] = args;
         const candidate = verifyPackage(file, version, sha256);
-        const npm = resolve(process.env.RELEASE_NPM_CLI);
-        const existing = queryVersion(npm, version);
+        const spec = process.env.RELEASE_NPM;
+        if (spec !== 'npm@11.15.0') throw new Error('发布 npm CLI 必须固定为已验证版本');
+        const npmArgs = ['exec', '--yes', '--ignore-scripts', '--package', spec, '--'];
+        const existing = await queryVersion('npm', version, npmArgs);
         if (existing) {
             if (existing.integrity !== candidate.integrity || !existing.signatures?.length) {
                 throw new Error('npm 已有版本字节不同或缺发布签名，拒绝续跑');
             }
             console.log('npm 已有相同签名候选，跳过上传');
         } else {
-            execFileSync(npm, ['publish', candidate.path, '--provenance'], { stdio: 'inherit' });
+            execFileSync('npm', [...npmArgs, 'publish', candidate.path, '--provenance'], { stdio: 'inherit' });
         }
     }
 }

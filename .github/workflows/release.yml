@@ -120,10 +120,8 @@ jobs:
         env:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
           EXPECTED_VERSION: ${{ needs.candidate.outputs.version }}
-          RELEASE_NPM_CLI: release/npm-cli/lib/node_modules/npm/bin/npm-cli.js
+          RELEASE_NPM: npm@11.15.0
         run: |
-          npm install --ignore-scripts --install-links=false --prefix release/npm-cli "npm@11.15.0"
-          test "$(node "$RELEASE_NPM_CLI" --version)" = "11.15.0"
           node scripts/publish-candidate.mjs "release/dsh-session-webhook-${EXPECTED_VERSION}.tgz" "$EXPECTED_VERSION" "$EXPECTED_SHA256"
 
   release:
