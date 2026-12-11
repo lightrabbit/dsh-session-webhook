@@ -9,9 +9,11 @@
 
 1. 仓库 Settings → Environments → `npm-publish`，启用 **Required reviewers**，指定维护者。
 2. **Deployment branches and tags** 选择受保护的 tag，并添加 `v*.*.*`。
-3. `master` 分支保护启用：要求 PR、CI 的 `构建与离线测试`、**Require signed commits**、
-   禁止 force-push 和删除分支。若开启 squash / rebase 合并，GitHub 网页产生的未签名新提交
-   会被签名门禁拒绝；只有确能提供已签名提交时才使用这两种方式，常规流程用 merge commit。
+3. `master` 分支保护启用 **Require signed commits**、禁止 force-push / 删除和线性历史；
+   本仓是单人维护模型，普通签名提交可以直接推送，不要求单人无法满足的 PR 自审。
+   **PR 中的 squash / rebase 合并不保留原作者签名，不应使用**；本地签名提交或 merge commit
+   才符合本仓约束。普通 CI 在 push / PR 上独立运行，分支策略不能代替人工发布审批。
+4. `v*.*.*` tag ruleset 必须禁止 update 和 deletion；Environment 的 tag 白名单不是防改写规则。
 4. 签名私钥仅保存在维护者的安全存储中；GitHub Actions 不需要、也绝不能取得签名私钥。
 
 ### npm
@@ -44,13 +46,13 @@ git config --global tag.gpgsign true
 # 本机校验签名时，需在 gpg.ssh.allowedsignersfile 中列出签名邮箱和对应公钥。
 ```
 
-在正常提交和推送完功能代码、PR 已合并且 CI 全绿后，运行：
+在正常提交已签名推送、CI 全绿后，运行：
 
 ```bash
 npm run release:prepare -- patch   # 或 minor / major
 ```
 
-脚本要求工作区干净、位于与远端完全同步的 `master`，检查提交签名、执行 `npm ci` 和
+脚本要求工作区干净、位于 `master`，且远端没有本地未包含的提交；检查提交签名、执行 `npm ci` 和
 `npm run check`，更新 `package.json` / `package-lock.json` / `docs/TOOL-CONTRACT.md`，
 创建**签名版本提交**与**签名 annotated tag**，但不推送、不发布。
 
@@ -89,8 +91,9 @@ SHA-256 和包内版本，再执行 `npm publish <候选包> --provenance`：**�
 项目依赖安装或 prepare**。随后用同一个 tarball 创建 GitHub Release。为支持 npm OIDC，
 发布 job 会以 `--ignore-scripts` 单独安装固定版本的 npm CLI，不安装本插件的依赖。
 
-Actions 使用固定 commit SHA，构建 job 只有 `contents: read`，只有发布 job 具有
-`contents: write` / `id-token: write`。审批人能确认的字节就是最终发布的字节。
+Actions 使用固定 commit SHA，构建 job 只有 `contents: read`；发布 job 具有
+`contents: read` / `id-token: write`，独立 Release job 才取得 `contents: write` 且无 OIDC。
+审批人能确认的字节就是最终发布的字节。
 
 ## 5. 边界与故障处理
 
