@@ -97,10 +97,11 @@ jobs:
       contents: read
       id-token: write
     steps:
+      # 候选包必须落在仓库工作区之外：checkout 会清空工作区，放进来会被连锅端。
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: npm-candidate-${{ needs.candidate.outputs.version }}
-          path: release
+          path: ${{ runner.temp }}/release-candidate
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.ref }}
@@ -122,7 +123,7 @@ jobs:
           EXPECTED_VERSION: ${{ needs.candidate.outputs.version }}
           RELEASE_NPM: npm@11.15.0
         run: |
-          node scripts/publish-candidate.mjs "release/dsh-session-webhook-${EXPECTED_VERSION}.tgz" "$EXPECTED_VERSION" "$EXPECTED_SHA256"
+          node scripts/publish-candidate.mjs "${RUNNER_TEMP}/release-candidate/dsh-session-webhook-${EXPECTED_VERSION}.tgz" "$EXPECTED_VERSION" "$EXPECTED_SHA256"
 
   release:
     name: 创建 GitHub Release
@@ -135,10 +136,11 @@ jobs:
       contents: write
       id-token: none
     steps:
+      # 与 publish job 同理：候选包放在仓库工作区之外，checkout 清不掉它。
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: npm-candidate-${{ needs.candidate.outputs.version }}
-          path: release
+          path: ${{ runner.temp }}/release-candidate
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.ref }}
@@ -150,7 +152,7 @@ jobs:
           TAG: ${{ needs.candidate.outputs.tag }}
           SHA256: ${{ needs.candidate.outputs.sha256 }}
         run: |
-          package="release/dsh-session-webhook-${VERSION}.tgz"
+          package="${RUNNER_TEMP}/release-candidate/dsh-session-webhook-${VERSION}.tgz"
           printf '%s  %s\n' "$SHA256" "$package" | sha256sum --check
           test "$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/$(git rev-parse "${GITHUB_REF_NAME}")" --jq '.object.sha')" = "${{ github.sha }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -169,5 +171,5 @@ jobs:
             echo '- tag、提交及 tag 签名均使用 GitHub 已登记的维护者公钥验证。'
             echo '- 发布包由审批前 job 构建，审批后仅校验 SHA-256，不重新构建。'
             echo "- npm：https://www.npmjs.com/package/dsh-session-webhook/v/${VERSION}"
-          } > release/notes.md
-          gh release create "$TAG" "$package" --verify-tag --title "$TAG" --notes-file release/notes.md
+          } > "${RUNNER_TEMP}/release-notes.md"
+          gh release create "$TAG" "$package" --verify-tag --title "$TAG" --notes-file "${RUNNER_TEMP}/release-notes.md"

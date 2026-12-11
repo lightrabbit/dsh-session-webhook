@@ -1,13 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, resolve } from 'node:path';
 
 const name = 'dsh-session-webhook';
 
-/** npm 对未发布版本用 E404 + 非零退出码表达，stdout 才是稳定的机器可读结果。 */
-export async function queryVersion(npm, version, prefix = []) {
+/** 逐版本查询 registry：404 表示未发布；其它非 2xx 一律视为故障。 */
+export async function queryVersion(version) {
     // registry 的逐版本文档对未发布版本返回稳定 HTTP 404，避免 npm CLI 的日志格式差异。
     const response = await fetch(`https://registry.npmjs.org/${name}/${version}`, {
         headers: { accept: 'application/json', 'user-agent': 'dsh-session-webhook-release' },
@@ -24,6 +24,9 @@ export async function queryVersion(npm, version, prefix = []) {
 
 export function verifyPackage(file, version, sha256) {
     const path = resolve(file);
+    if (!existsSync(path)) {
+        throw new Error(`候选包不存在：${path}。请检查 download-artifact 的 path 是否指向这里，以及 job 中是否有 checkout/clean 清空了工作区。`);
+    }
     if (basename(path) !== `${name}-${version}.tgz`) throw new Error('候选包文件名与版本不符');
     const bytes = readFileSync(path);
     const digest = createHash('sha256').update(bytes).digest('hex');
@@ -38,7 +41,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (args[0] === '--query-only') {
         const version = args[1];
         if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) throw new Error('用法：--query-only X.Y.Z');
-        const result = await queryVersion('npm', version);
+        const result = await queryVersion(version);
         console.log(result ? `npm 已存在 ${version}` : `npm 尚无 ${version}，允许作为新版本`);
     } else {
         const [file, version, sha256] = args;
@@ -46,7 +49,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         const spec = process.env.RELEASE_NPM;
         if (spec !== 'npm@11.15.0') throw new Error('发布 npm CLI 必须固定为已验证版本');
         const npmArgs = ['exec', '--yes', '--ignore-scripts', '--package', spec, '--'];
-        const existing = await queryVersion('npm', version, npmArgs);
+        const existing = await queryVersion(version);
         if (existing) {
             if (existing.integrity !== candidate.integrity || !existing.signatures?.length) {
                 throw new Error('npm 已有版本字节不同或缺发布签名，拒绝续跑');

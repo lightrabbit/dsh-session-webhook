@@ -98,6 +98,10 @@ Actions 使用固定 commit SHA，构建 job 只有 `contents: read`；发布 jo
 
 ## 5. 边界与故障处理
 
+- **候选包必须放在仓库工作区之外**（`${{ runner.temp }}/release-candidate`）。
+  `actions/checkout` 会先清空工作区再克隆；v0.3.8 曾因 download 在 checkout 之前、
+  候选包被顺手删掉而在审批后 ENOENT。任何往 job 里加 checkout / clean / 缓存恢复的
+  改动都要重新审视这条边界。
 - 人工审批降低恶意 tag 直接发供应链包的风险，但不能替代分支保护、安全的私钥存储、
   GitHub 账户 2FA 或另一人的独立代码审查。
 - 若已推送错误 tag，先拒绝审批；不要删除已发布版本。代码缺陷通过新的签名 patch 版本修复。
