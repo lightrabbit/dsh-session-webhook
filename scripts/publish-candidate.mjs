@@ -1,0 +1,60 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { basename, resolve } from 'node:path';
+
+const name = 'dsh-session-webhook';
+
+/** npm 对未发布版本用 E404 + 非零退出码表达，stdout 才是稳定的机器可读结果。 */
+export function queryVersion(npm, version) {
+    let result;
+    try {
+        result = JSON.parse(execFileSync(npm, ['view', `${name}@${version}`, 'dist', '--json'], {
+            encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+        }));
+    } catch (error) {
+        if (typeof error.stdout !== 'string') throw error;
+        result = JSON.parse(error.stdout);
+    }
+    if (result.error) {
+        if (result.error.code === 'E404') return null;
+        throw new Error(`npm 版本查询失败：${result.error.code} ${result.error.summary}`);
+    }
+    if (typeof result.integrity !== 'string') throw new Error('npm 响应缺少完整性信息');
+    return result;
+}
+
+export function verifyPackage(file, version, sha256) {
+    const path = resolve(file);
+    if (basename(path) !== `${name}-${version}.tgz`) throw new Error('候选包文件名与版本不符');
+    const bytes = readFileSync(path);
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    if (digest !== sha256) throw new Error('候选包 SHA-256 与审批前记录不符');
+    const manifest = JSON.parse(execFileSync('tar', ['-xOf', path, 'package/package.json'], { encoding: 'utf8' }));
+    if (manifest.name !== name || manifest.version !== version) throw new Error('候选包内名称或版本不符');
+    return { path, integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}` };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    const args = process.argv.slice(2);
+    if (args[0] === '--query-only') {
+        const version = args[1];
+        if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) throw new Error('用法：--query-only X.Y.Z');
+        const result = queryVersion('npm', version);
+        console.log(result ? `npm 已存在 ${version}` : `npm 尚无 ${version}，允许作为新版本`);
+    } else {
+        const [file, version, sha256] = args;
+        const candidate = verifyPackage(file, version, sha256);
+        const npm = resolve(process.env.RELEASE_NPM_CLI);
+        const existing = queryVersion(npm, version);
+        if (existing) {
+            if (existing.integrity !== candidate.integrity || !existing.signatures?.length) {
+                throw new Error('npm 已有版本字节不同或缺发布签名，拒绝续跑');
+            }
+            console.log('npm 已有相同签名候选，跳过上传');
+        } else {
+            execFileSync(npm, ['publish', candidate.path, '--provenance'], { stdio: 'inherit' });
+        }
+    }
+}

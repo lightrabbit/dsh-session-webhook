@@ -120,29 +120,11 @@ jobs:
         env:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
           EXPECTED_VERSION: ${{ needs.candidate.outputs.version }}
-          EXPECTED_TAG: ${{ needs.candidate.outputs.tag }}
+          RELEASE_NPM_CLI: release/npm-cli/lib/node_modules/npm/bin/npm-cli.js
         run: |
-          package="release/dsh-session-webhook-${EXPECTED_VERSION}.tgz"
-          test -f "$package"
-          printf '%s  %s\n' "$EXPECTED_SHA256" "$package" | sha256sum --check
-          test "$(tar -xOf "$package" package/package.json | node -e "let s='';process.stdin.on('data',c=>s+=c).on('end',()=>console.log(JSON.parse(s).version))")" = "$EXPECTED_VERSION"
           npm install --ignore-scripts --install-links=false --prefix release/npm-cli "npm@11.15.0"
-          test "$(node release/npm-cli/lib/node_modules/npm/bin/npm-cli.js --version)" = "11.15.0"
-          existing="$(node release/npm-cli/lib/node_modules/npm/bin/npm-cli.js view "dsh-session-webhook@${EXPECTED_VERSION}" dist --json)"
-          if [ "$existing" != "" ]; then
-            # 这是 JavaScript 源码，不是 shell 变量引用。
-            # shellcheck disable=SC2016
-            EXISTING="$existing" node -e '
-              const { readFileSync } = require("node:fs");
-              const { createHash } = require("node:crypto");
-              const dist = JSON.parse(process.env.EXISTING);
-              if (!dist || !dist.integrity || !dist.signatures?.length) throw new Error("已存在版本缺少完整性信息或发布签名，拒绝复用");
-              const digest = createHash("sha512").update(readFileSync("release/dsh-session-webhook-" + process.env.EXPECTED_VERSION + ".tgz")).digest("base64");
-              if (dist.integrity !== `sha512-${digest}`) throw new Error("npm 已有版本的包字节与本候选不同，拒绝续跑");
-            '
-          else
-            node release/npm-cli/lib/node_modules/npm/bin/npm-cli.js publish "$package" --provenance
-          fi
+          test "$(node "$RELEASE_NPM_CLI" --version)" = "11.15.0"
+          node scripts/publish-candidate.mjs "release/dsh-session-webhook-${EXPECTED_VERSION}.tgz" "$EXPECTED_VERSION" "$EXPECTED_SHA256"
 
   release:
     name: 创建 GitHub Release
