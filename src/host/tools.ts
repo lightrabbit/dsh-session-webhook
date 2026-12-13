@@ -433,7 +433,7 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
         name: 'session_webhook_revoke',
         description: '撤销**当前会话**的一条 webhook 端点（URL 立即失效，同会话其它端点不受影响），并删除它的 urlFile。'
             + '参数 id 与 name 只能给一个。只能撤销 createdBy 为 agent（即本工具或同会话 agent 创建）的端点；'
-            + 'UI 里创建的端点会报 ui-owned-endpoint，请在会话菜单「Webhook 端点…」里删除。'
+            + 'UI 里创建的端点会报 ui-owned-endpoint，请在侧边栏会话行的菜单「Webhook 端点…」里删除。'
             + '失败时返回的错误消息固定以 `[<稳定错误码>]` 开头（例如 `[ui-owned-endpoint]`、`[name-taken]`），可据此决定下一步（换名字 / 去界面撤销 / 重试）。',
         parameters: {
             id: { type: 'string', description: '端点 id（与 name 二选一）。' },
@@ -469,7 +469,7 @@ export function registerWebhookTools(options: WebhookToolsOptions): () => void {
                 const hook = resolveOwnedEndpoint(store, sessionId, { id, name });
                 if ((hook.createdBy ?? 'ui') !== 'agent') {
                     throw fail(409, 'ui-owned-endpoint',
-                        `端点「${hook.name}」由界面创建，工具不能撤销。请在会话菜单「Webhook 端点…」里删除它。`);
+                        `端点「${hook.name}」由界面创建，工具不能撤销。请在侧边栏会话行的菜单「Webhook 端点…」里删除它。`);
                 }
                 await store.revoke(hook.id);
                 // 端点已经删了（URL 立即失效）：urlFile / raw 载荷清理失败只告警，不让工具报「撤销失败」

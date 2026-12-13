@@ -56,8 +56,8 @@ createdBy(ui|agent) / maskedUrl / deliveryCount / lastStatus / urlFiles`。
 | `id` | string | 与 `name` **二选一** |
 | `name` | string | 同上 |
 
-**只能撤销 `createdBy: 'agent'` 的端点。** UI 里建的会报 `[ui-owned-endpoint]`，需在会话菜单
-「Webhook 端点…」里删。这是故意的：agent 不该能静默拆掉人工配置的链路。
+**只能撤销 `createdBy: 'agent'` 的端点。** UI 里建的会报 `[ui-owned-endpoint]`，需在侧边栏会话行的
+菜单「Webhook 端点…」里删。这是故意的：agent 不该能静默拆掉人工配置的链路。
 
 ## 2. 错误契约（对接方必须读）
 
@@ -66,7 +66,7 @@ createdBy(ui|agent) / maskedUrl / deliveryCount / lastStatus / urlFiles`。
 ```
 [unknown-endpoint] 当前会话没有名为「github-notify」的端点
 [bad-request] 必须提供 id 或 name 之一
-[ui-owned-endpoint] 这条端点由 Web 界面创建，请到会话菜单「Webhook 端点…」里撤销
+[ui-owned-endpoint] 这条端点由 Web 界面创建，请到侧边栏会话行的菜单「Webhook 端点…」里撤销
 [name-taken] 当前会话已有名为「x」的端点（hookId=wh_…，maskedUrl=si_…）
 ```
 
